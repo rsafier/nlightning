@@ -205,7 +205,7 @@ namespace NLightning.Infrastructure.Persistence.CompiledModels.Sqlite
             TrampolineRelayEntityEntityType.CreateAnnotations(trampolineRelayEntity);
             TrampolineRelayPartEntityEntityType.CreateAnnotations(trampolineRelayPartEntity);
 
-            AddAnnotation("ProductVersion", "10.0.12");
+            AddAnnotation("ProductVersion", "10.0.16");
             AddRuntimeAnnotation("Relational:RelationalModelFactory", () => CreateRelationalModel());
         }
 

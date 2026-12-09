@@ -202,10 +202,10 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 |---|---|---|---|---|---|
 | open | 0 | 0 | 2 | 116 | 118 |
 | in-progress | 0 | 1 | 8 | 0 | 9 |
-| fixed | 15 | 77 | 287 | 545 | 924 |
+| fixed | 15 | 78 | 287 | 545 | 925 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **78** | **307** | **684** | **1084** |
+| **Total** | **15** | **79** | **307** | **684** | **1085** |
 
 ### Epics
 
@@ -11483,3 +11483,14 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Evidence:** Every `payinvoice` call holds a named-pipe instance until its outcome. At the old limit of 64, 64 pending requests leave no spare instance for the accept loop or short control commands. The existing concurrent-client regression extended to 80 held clients fails on the original code: only 64 handlers enter. The installed .NET 10.0.3 macOS runtime enforces the cap in `NamedPipeServerStream.SharedServer.Get`; constructor validation permits bounded counts from 1 through 254 or the `MaxAllowedServerInstances` sentinel -1.
 - **Fix sketch:** raise the bounded instance limit to 128, leaving headroom for control traffic alongside 64 long-running requests. Preserve owner-only pipes, authentication, read deadlines and cleanup. Branch `wip/ipc-capacity`.
 - **Validation:** The original >10-client regression remains; the additional 80-held-client case covers the previous capacity boundary. All 14 named-pipe service tests pass on net10.0 Release, including 15 and 80 simultaneously held clients. Independent source reviews cleared the bounded cap and unchanged authentication/lifetime behavior. Release build has zero warnings/errors and full formatting passes. The owner accepted these checks for the limit-only change and waived another heavy suite/framework/matrix run; no full-gate coverage is claimed for the new limit.
+
+### NL-1412 NuGet advisories on System.Security.Cryptography.Xml 10.0.12 and Pkcs 10.0.12 / 9.0.11 in most projects
+- **Status:** fixed (this commit)
+- **Severity:** high
+- **Kind:** tech-debt
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/NLightning.Infrastructure.Bitcoin.csproj` (the pin), `src/NLightning.Infrastructure.Persistence*/*.csproj`, every `Microsoft.*` 10.0.12 reference
+- **Evidence:** 2026-12-09, `dotnet restore` on SDK 11.0.101: 111 NU1902/NU1903 warnings. `System.Security.Cryptography.Xml` 10.0.12 (GHSA-7hqp-7c5m-4vq6, GHSA-c399-9853-6jmj, GHSA-r955-8q5j-3h83, high) and its dependency `System.Security.Cryptography.Pkcs` 10.0.12 (GHSA-846f-f764-76mx high, GHSA-2fmv-rv2c-59x7 moderate) in 19 projects, and `Pkcs` 9.0.11 (the same two) in 8. Parents (`dotnet nuget why`): Xml comes from NetMQ 4.0.2.2 -> `System.ServiceModel.Primitives` 8.1.2 (asks for 8.0.2) and from our own NL-170 pin in Infrastructure.Bitcoin, which had itself become the vulnerable version; Pkcs 10.0.12 only through that Xml; Pkcs 9.0.11 from `Microsoft.EntityFrameworkCore.SqlServer` 10.0.12 -> `Microsoft.Data.SqlClient` 6.1.6. Reach: no source file of ours names a type of either assembly (`SignedXml`, `EncryptedXml`, `SignedCms`, `EnvelopedCms`, `System.Security.Cryptography.Xml`/`.Pkcs`: no match in `src`, `test`, `tools`); the Xml assembly is loaded only if NetMQ's ServiceModel dependency is used, which a ZMQ SUB socket never does, and Pkcs through SqlClient only on a SQL Server node. Our TLS code (`X509CertificateLoader.LoadPkcs12`, `CreateFromPem`) is the runtime's own `System.Security.Cryptography`, patched by the runtime, not by these packages.
+- **Fix:** the pin moved to `System.Security.Cryptography.Xml` 10.0.16 (it depends on `Pkcs` 10.0.16); EF Core 10.0.12 -> 10.0.16, whose SqlServer provider depends on `Microsoft.Data.SqlClient` 6.1.8 and `Pkcs` 10.0.13 (not flagged); every `Microsoft.Extensions.*` 10.0.12 -> 10.0.16, Npgsql and `Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.3 -> 10.0.4, the Blazor test projects' `Microsoft.AspNetCore.*`/`ILLink.Tasks` 10.0.5 -> 10.0.16. The NL-170 pin of `SQLitePCLRaw.bundle_e_sqlite3` 2.1.12 is removed: EF Core Sqlite 10.0.16 asks for 2.1.14 and the pin had become a downgrade (NU1605). NetMQ stays at 4.0.2.2: 4.0.4.5 still asks for Xml 10.0.13 through the same dependency, so the pin would stay either way. Nothing is suppressed. The compiled models' `ProductVersion` annotation is 10.0.16 (a regeneration with dotnet-ef 10.0.16 changes nothing else); no migration, `HasPendingModelChanges` false for the three providers (`PersistenceConfigurationTests`, `CompiledModelTests`).
+- **Validation:** `dotnet list NLightning.sln package --vulnerable --include-transitive`: no vulnerable package in the 43 restored projects (the two Blazor projects are not in the Release restore); Release `--no-incremental` build 0 warnings.
+- **Blocks/Blocked-by:** Related NL-170, NL-1413
+- **Plan ref:** —
