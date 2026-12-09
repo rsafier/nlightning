@@ -316,74 +316,98 @@ internal sealed class P2mrSpendVerifier
                     stack.Add(stack[^1]);
                     return P2mrSpendError.None;
                 case OpEqual or OpEqualVerify:
-                    {
-                        if (stack.Count < 2)
-                            return P2mrSpendError.InvalidStackOperation;
-                        var equal = stack[^1].AsSpan().SequenceEqual(stack[^2]);
-                        stack.RemoveRange(stack.Count - 2, 2);
-                        if (opcode == OpEqual)
-                            stack.Add(equal ? [1] : []);
-                        else if (!equal)
-                            return P2mrSpendError.EqualVerify;
-                        return P2mrSpendError.None;
-                    }
+                    return Equal(opcode, stack);
                 case OpNot:
-                    {
-                        if (stack.Count < 1)
-                            return P2mrSpendError.InvalidStackOperation;
-                        if (!TryReadNumber(stack[^1], out var number))
-                            return P2mrSpendError.ScriptNumber;
-                        stack[^1] = number == 0 ? [1] : [];
-                        return P2mrSpendError.None;
-                    }
+                    return Not(stack);
                 case OpNumEqual:
-                    {
-                        if (stack.Count < 2)
-                            return P2mrSpendError.InvalidStackOperation;
-                        if (!TryReadNumber(stack[^1], out var b) || !TryReadNumber(stack[^2], out var a))
-                            return P2mrSpendError.ScriptNumber;
-                        stack.RemoveRange(stack.Count - 2, 2);
-                        stack.Add(a == b ? [1] : []);
-                        return P2mrSpendError.None;
-                    }
+                    return NumEqual(stack);
                 case OpSha256:
                     if (stack.Count < 1)
                         return P2mrSpendError.InvalidStackOperation;
                     stack[^1] = SHA256.HashData(stack[^1]);
                     return P2mrSpendError.None;
                 case OpCheckSig or OpCheckSigVerify:
-                    {
-                        if (stack.Count < 2)
-                            return P2mrSpendError.InvalidStackOperation;
-                        var error = CheckSig(stack[^2], stack[^1], out var success);
-                        if (error != P2mrSpendError.None)
-                            return error;
-                        stack.RemoveRange(stack.Count - 2, 2);
-                        if (opcode == OpCheckSig)
-                            stack.Add(success ? [1] : []);
-                        else if (!success)
-                            return P2mrSpendError.CheckSigVerify;
-                        return P2mrSpendError.None;
-                    }
+                    return CheckSigOp(opcode, stack);
                 case OpCheckSigAdd:
-                    {
-                        // sig num pubkey -> num + (the signature is valid)
-                        if (stack.Count < 3)
-                            return P2mrSpendError.InvalidStackOperation;
-                        if (!TryReadNumber(stack[^2], out var number))
-                            return P2mrSpendError.ScriptNumber;
-                        var error = CheckSig(stack[^3], stack[^1], out var success);
-                        if (error != P2mrSpendError.None)
-                            return error;
-                        stack.RemoveRange(stack.Count - 3, 3);
-                        stack.Add(WriteNumber(number + (success ? 1 : 0)));
-                        return P2mrSpendError.None;
-                    }
+                    return CheckSigAdd(stack);
                 case OpCheckMultisig or OpCheckMultisigVerify:
                     return P2mrSpendError.CheckMultisig;
                 default:
                     return P2mrSpendError.UnsupportedOpcode;
             }
+        }
+
+        private static P2mrSpendError Equal(byte opcode, List<byte[]> stack)
+        {
+            if (stack.Count < 2)
+                return P2mrSpendError.InvalidStackOperation;
+
+            var equal = stack[^1].AsSpan().SequenceEqual(stack[^2]);
+            stack.RemoveRange(stack.Count - 2, 2);
+            if (opcode == OpEqual)
+                stack.Add(equal ? [1] : []);
+            else if (!equal)
+                return P2mrSpendError.EqualVerify;
+
+            return P2mrSpendError.None;
+        }
+
+        private static P2mrSpendError Not(List<byte[]> stack)
+        {
+            if (stack.Count < 1)
+                return P2mrSpendError.InvalidStackOperation;
+            if (!TryReadNumber(stack[^1], out var number))
+                return P2mrSpendError.ScriptNumber;
+
+            stack[^1] = number == 0 ? [1] : [];
+            return P2mrSpendError.None;
+        }
+
+        private static P2mrSpendError NumEqual(List<byte[]> stack)
+        {
+            if (stack.Count < 2)
+                return P2mrSpendError.InvalidStackOperation;
+            if (!TryReadNumber(stack[^1], out var b) || !TryReadNumber(stack[^2], out var a))
+                return P2mrSpendError.ScriptNumber;
+
+            stack.RemoveRange(stack.Count - 2, 2);
+            stack.Add(a == b ? [1] : []);
+            return P2mrSpendError.None;
+        }
+
+        private P2mrSpendError CheckSigOp(byte opcode, List<byte[]> stack)
+        {
+            if (stack.Count < 2)
+                return P2mrSpendError.InvalidStackOperation;
+
+            var error = CheckSig(stack[^2], stack[^1], out var success);
+            if (error != P2mrSpendError.None)
+                return error;
+
+            stack.RemoveRange(stack.Count - 2, 2);
+            if (opcode == OpCheckSig)
+                stack.Add(success ? [1] : []);
+            else if (!success)
+                return P2mrSpendError.CheckSigVerify;
+
+            return P2mrSpendError.None;
+        }
+
+        /// <summary><c>sig num pubkey</c> becomes <c>num + (the signature is valid)</c>.</summary>
+        private P2mrSpendError CheckSigAdd(List<byte[]> stack)
+        {
+            if (stack.Count < 3)
+                return P2mrSpendError.InvalidStackOperation;
+            if (!TryReadNumber(stack[^2], out var number))
+                return P2mrSpendError.ScriptNumber;
+
+            var error = CheckSig(stack[^3], stack[^1], out var success);
+            if (error != P2mrSpendError.None)
+                return error;
+
+            stack.RemoveRange(stack.Count - 3, 3);
+            stack.Add(WriteNumber(number + (success ? 1 : 0)));
+            return P2mrSpendError.None;
         }
 
         /// <summary><c>EvalChecksigP2MR</c>.</summary>

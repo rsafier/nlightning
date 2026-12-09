@@ -170,6 +170,7 @@ leaves: SHRINCS 0x01, hybrid 0x07, ECC 98-byte key). No local bitcoind: faucet a
 | Send through the hybrid 0x07 leaf (745-byte signature, 379 vB) | `747a1b574ace07a8947c73b0718aa0db8309df9e1998661cc5db7c50261a49d4` | 664 |
 | Send through the ECC leaf (197-byte signature, 222 vB) | `0e9f3f5cc609ab6647858b68276292ff57562fe299f88ec1ea7a8b320981caea` | 665 |
 | Three-input send through the SHRINCS leaf (counters 1, 2, 3: 565, 581, 597 bytes; 747 vB) | `dc5a986c005f9a8783b39af689f225573c2683a321a910bbf7a63ed44b2593a9` | 667 |
+| After the last code change: ECC leaf again, and the hybrid leaf at counter 1 (761-byte signature) | `0d30bd4c323950cf69aa3adca9d2e88c94dd1e87488842b127253844f9947654`, `29d3e4e4493892569d7a9afea6a3980649bbe69e1ad6f2c3483bd695315bb9f4` | accepted by the mempool when recorded |
 
 Finding: the explorer's address endpoints (`/address/<addr>`, `/utxo`, `/txs`, `/scripthash/...`) timed out on
 that day while transaction endpoints answered in 5 to 15 s. The tool therefore keeps its own record of outputs

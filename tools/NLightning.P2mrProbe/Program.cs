@@ -214,27 +214,14 @@ internal static class Program
                           : await client.GetFeeRateAsync(ct);
         var builder = services.GetRequiredService<P2mrSpendBuilder>();
         var payments = new[] { new P2mrPayment(destination, sats) };
-        P2mrSpendResult spend;
-        switch (leafName)
+        var spend = leafName switch
         {
-            case "shrincs" or "hybrid":
-                {
-                    // The counter file commits each claim before the signature that uses it is made.
-                    var store = new FileShrincsCounterStore(Path.Combine(directory, ProbeWallet.CounterFileName));
-                    var policy = options.Has("--allow-stateless")
-                                     ? ShrincsExhaustionPolicy.Stateless
-                                     : ShrincsExhaustionPolicy.Fail;
-                    spend = await builder.BuildPqcAsync(wallet.Tree, leafName == "shrincs" ? wallet.Shrincs : wallet.Hybrid,
-                                                        coins, payments, feeRate, store, policy, ct);
-                    break;
-                }
-            case "ecc":
-                spend = builder.BuildEcc(wallet.Tree, wallet.Ecc, coins, payments, feeRate,
-                                         await client.IsTripwireTrippedAsync(ct));
-                break;
-            default:
-                throw new ArgumentException("--leaf is shrincs, hybrid or ecc");
-        }
+            "shrincs" => await BuildPqcAsync(wallet.Shrincs),
+            "hybrid" => await BuildPqcAsync(wallet.Hybrid),
+            "ecc" => builder.BuildEcc(wallet.Tree, wallet.Ecc, coins, payments, feeRate,
+                                      await client.IsTripwireTrippedAsync(ct)),
+            _ => throw new ArgumentException("--leaf is shrincs, hybrid or ecc")
+        };
 
         Console.WriteLine($"Spending {coins.Count} input(s) through the {leafName} leaf: {spend.VirtualSize} vbytes, "
                         + $"fee {spend.FeeSat} sat, change {spend.ChangeSat} sat, "
@@ -255,6 +242,14 @@ internal static class Program
         known.Save();
         Console.WriteLine($"Broadcast: {spend.TxId}");
         return 0;
+
+        Task<P2mrSpendResult> BuildPqcAsync(P2mrPqcSigningKey key)
+        {
+            // The counter file commits each claim before the signature that uses it is made.
+            var store = new FileShrincsCounterStore(Path.Combine(directory, ProbeWallet.CounterFileName));
+            var policy = options.Has("--allow-stateless") ? ShrincsExhaustionPolicy.Stateless : ShrincsExhaustionPolicy.Fail;
+            return builder.BuildPqcAsync(wallet.Tree, key, coins, payments, feeRate, store, policy, ct);
+        }
     }
 
     private static async Task<int> TxStatusAsync(Options options, ShrincsNetClient client, CancellationToken ct)

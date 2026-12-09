@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -119,8 +118,9 @@ internal sealed class ShrincsNetClient : IDisposable
             throw new InvalidOperationException($"The faucet asks for {bits} bits of work: more than this tool does");
 
         var nonce = SolveProofOfWork(challenge, bits, ct);
-        using var response = await _http.PostAsJsonAsync($"{_faucet}/api/claim",
-                                                         new { address, sats, challenge, nonce }, ct);
+        using var request = new StringContent(JsonSerializer.Serialize(new { address, sats, challenge, nonce }),
+                                              Encoding.UTF8, "application/json");
+        using var response = await _http.PostAsync($"{_faucet}/api/claim", request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         if (!response.IsSuccessStatusCode)
             throw new InvalidOperationException($"The faucet refused the claim ({(int)response.StatusCode}): {body.Trim()}");
