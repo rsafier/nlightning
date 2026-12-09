@@ -52,6 +52,7 @@ internal static class Program
                 "scan" => await ScanAsync(directory, services, client, cancellation.Token),
                 "send" => await SendAsync(directory, options, services, client, cancellation.Token),
                 "txstatus" => await TxStatusAsync(options, client, cancellation.Token),
+                "bench" => await BenchAsync(services, cancellation.Token),
                 _ => Fail($"Unknown command '{args[0]}'")
             };
         }
@@ -263,6 +264,59 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>Times the experimental primitives on this machine (no network, throwaway keys).</summary>
+    private static async Task<int> BenchAsync(IServiceProvider services, CancellationToken ct)
+    {
+        var shrincs = services.GetRequiredService<IShrincsService>();
+        var p521 = services.GetRequiredService<IP521SchnorrService>();
+        var message = new byte[32];
+        var seed = new byte[48];
+
+        foreach (var structure in new[]
+                 {
+                     ShrincsStructure.Unbalanced(32), ShrincsStructure.Balanced(8), ShrincsStructure.Balanced(12),
+                     ShrincsStructure.Balanced(16)
+                 })
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var (secretKey, publicKey) = shrincs.GenerateKey(seed, structure);
+            var keygen = watch.Elapsed;
+            var store = new InMemoryShrincsCounterStore();
+            watch.Restart();
+            var signature = await shrincs.SignStatefulAsync(secretKey, message, default, store, cancellationToken: ct);
+            var sign = watch.Elapsed;
+            watch.Restart();
+            var valid = shrincs.Verify(message, signature.Signature, default, publicKey);
+            Console.WriteLine($"SHRINCS {(structure.IsBalanced ? "balanced" : "unbalanced")} depth {structure.Depth,2}: "
+                            + $"keygen {keygen.TotalMilliseconds,9:F1} ms, stateful sign {sign.TotalMilliseconds,9:F1} ms "
+                            + $"({signature.Signature.Length} bytes), verify {watch.Elapsed.TotalMilliseconds:F2} ms ({valid})");
+            if (structure.Depth != 32)
+                continue;
+
+            watch.Restart();
+            var stateless = shrincs.SignStateless(secretKey, message, default);
+            sign = watch.Elapsed;
+            watch.Restart();
+            valid = shrincs.Verify(message, stateless, default, publicKey);
+            Console.WriteLine($"SHRINCS stateless: sign {sign.TotalMilliseconds:F1} ms ({stateless.Length} bytes), "
+                            + $"verify {watch.Elapsed.TotalMilliseconds:F2} ms ({valid})");
+        }
+
+        var p521Secret = p521.GenerateSecretKey();
+        var p521Public = p521.GetPublicKey(p521Secret);
+        var p521Watch = System.Diagnostics.Stopwatch.StartNew();
+        byte[] p521Signature = [];
+        for (var i = 0; i < 10; i++)
+            p521Signature = p521.Sign(p521Secret, message);
+        var p521Sign = p521Watch.Elapsed / 10;
+        p521Watch.Restart();
+        for (var i = 0; i < 10; i++)
+            p521.Verify(p521Public, message, p521Signature);
+        Console.WriteLine($"P-521 Schnorr: sign {p521Sign.TotalMilliseconds:F1} ms (includes a verification), "
+                        + $"verify {(p521Watch.Elapsed / 10).TotalMilliseconds:F1} ms");
+        return 0;
+    }
+
     /// <summary>A recorded output is spent only if the explorer's raw transaction still shows it as ours.</summary>
     private static async Task<P2mrCoin> CheckedAsync(P2mrCoin coin, ProbeWallet wallet, ShrincsNetClient client,
                                                      CancellationToken ct)
@@ -314,6 +368,7 @@ internal static class Program
               send --to <address|self> --sats <n> [--leaf shrincs|hybrid|ecc] [--fee-rate <sat/vB>]
                    [--spend-unconfirmed] [--allow-stateless] [--dry-run]
               txstatus --txid <id>                      where a transaction is
+              bench                                     time SHRINCS and P-521 on this machine (no network)
 
             Options for every command:
               --dir <directory>     the key and state directory (default ./.p2mr-probe); never copy or restore it

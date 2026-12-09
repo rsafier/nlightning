@@ -42,6 +42,15 @@ before the signature that uses it is made.
 - Every input of a `shrincs` or `hybrid` spend costs one counter, and signatures grow by 16 bytes per counter.
   When a key runs out, `send` refuses unless `--allow-stateless` (5,777-byte signatures, no counter).
 
-The tool does not trust the explorer with what it signs: an output it lists is used only if the raw transaction
-served under that id hashes to the id and pays this wallet's script that amount. Every signed spend is checked with
-the library's own P2MR verifier before it is broadcast.
+## Outputs
+
+The explorer's address index may be slow or unavailable, so the tool keeps its own record of unspent outputs in
+`coins.json`: the faucet's payment, the outputs of `import --txid <id>`, and its own change and self-payments.
+`scan` asks the address index for outputs it does not know. Unlike the counter file, `coins.json` is safe to lose:
+`import` rebuilds it.
+
+The tool does not trust the explorer with what it signs: an output is used only if the raw transaction served under
+its id hashes to that id and pays this wallet's script the recorded amount. Every signed spend is checked with the
+library's own P2MR verifier before it is broadcast.
+
+`bench` times key generation, signing and verification on this machine (no network, throwaway keys).

@@ -92,7 +92,9 @@ internal sealed class P2mrSigner : IP2mrSigner
         if (!IsDefinedHashType(hashType))
             throw new ArgumentException("Undefined hash type", nameof(hashType));
 
-        byte[] secp = key.Secp256K1SecretKey is null ? [] : SignSecp256K1(key.Secp256K1SecretKey, sighash, auxRand);
+        var secp = key.Secp256K1SecretKey is null
+                       ? Array.Empty<byte>()
+                       : SignSecp256K1(key.Secp256K1SecretKey, sighash, auxRand);
         var p521 = _p521.Sign(key.P521SecretKey, [.. sighash, .. secp], auxRand);
         return hashType == 0 ? [.. secp, .. p521] : [.. secp, .. p521, hashType];
     }

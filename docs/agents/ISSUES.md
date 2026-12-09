@@ -200,14 +200,16 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 
 | Status | critical | high | medium | low | Total |
 |---|---|---|---|---|---|
-| open | 0 | 0 | 2 | 116 | 118 |
-| in-progress | 0 | 1 | 8 | 0 | 9 |
-| fixed | 15 | 77 | 287 | 545 | 924 |
+| open | 0 | 0 | 2 | 121 | 123 |
+| in-progress | 0 | 1 | 9 | 0 | 10 |
+| fixed | 15 | 77 | 287 | 549 | 928 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **78** | **307** | **684** | **1084** |
+| **Total** | **15** | **78** | **308** | **693** | **1094** |
 
 ### Epics
+
+- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436..NL-1439)
 
 - NL-1304: Remote signing production readiness (in-progress, medium; native daemon, injected provisioning, durable signer receipts and live LND proof implemented; pinned VLS core spike; application recovery, compaction, VLS adapter and Nitro follow-ups NL-1305..NL-1308)
 
@@ -11483,3 +11485,90 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Evidence:** Every `payinvoice` call holds a named-pipe instance until its outcome. At the old limit of 64, 64 pending requests leave no spare instance for the accept loop or short control commands. The existing concurrent-client regression extended to 80 held clients fails on the original code: only 64 handlers enter. The installed .NET 10.0.3 macOS runtime enforces the cap in `NamedPipeServerStream.SharedServer.Get`; constructor validation permits bounded counts from 1 through 254 or the `MaxAllowedServerInstances` sentinel -1.
 - **Fix sketch:** raise the bounded instance limit to 128, leaving headroom for control traffic alongside 64 long-running requests. Preserve owner-only pipes, authentication, read deadlines and cleanup. Branch `wip/ipc-capacity`.
 - **Validation:** The original >10-client regression remains; the additional 80-held-client case covers the previous capacity boundary. All 14 named-pipe service tests pass on net10.0 Release, including 15 and 80 simultaneously held clients. Independent source reviews cleared the bounded cap and unchanged authentication/lifetime behavior. Release build has zero warnings/errors and full formatting passes. The owner accepted these checks for the limit-only change and waived another heavy suite/framework/matrix run; no full-gate coverage is claimed for the new limit.
+
+## P2MR and post-quantum signatures (experimental)
+
+### NL-1430 P2MR and post-quantum signatures for SHRINCSNET, a prototype soft fork on a custom signet (epic)
+- **Status:** in-progress (P0-P2 built on `wip/p2mr-spike`; P3 is a design section, not scheduled)
+- **Severity:** medium
+- **Kind:** feature
+- **Location:** `docs/agents/P2MR_PQC_PLAN.md`
+- **Evidence:** SHRINCSNET (`shrincsnet/bitcoin-dev` at `d8b78453`, a Bitcoin Core v32.1 fork) activates Pay-to-Merkle-Root outputs (witness v2, `tb1z`) whose script leaves check SHRINCS (hash-based, stateful with a stateless fallback), P-521 Schnorr and hybrids of them with secp256k1, plus a Tripwire that ends the ECC leaf version. It is an unreviewed prototype whose rules are expected to change. The wave is the foundation for later experimental channels: library code first, used by nothing in the node, nothing on by default.
+- **Fix sketch:** the phases of the plan:
+  - P0 crypto: P-521 Schnorr NL-1431, SHRINCS with a commit-before-sign counter port NL-1432, the hybrid combiner (both).
+  - P1: P2MR script template, bech32m v2 addresses, tree and control block, the signature message NL-1433.
+  - P2: wallet spend builder, the network definition and the console wallet with a live send and receive NL-1434.
+  - P3: an experimental channel type, design only NL-1435.
+  - Follow-ups: P-521 arithmetic NL-1436, a cached SHRINCS signer NL-1437, the database counter store NL-1438, a daemon preset and NBitcoin witness v2 NL-1439.
+
+### NL-1431 P-521 Schnorr signatures (BIP 340 over secp521r1 with SHA-512 tagged hashes)
+- **Status:** fixed (4b3ce121)
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Domain/Crypto/Interfaces/IP521SchnorrService.cs`, `src/NLightning.Infrastructure.Bitcoin/Crypto/P521/`
+- **Evidence:** Needed by the ECC leaf version and by every hybrid key of P2MR. .NET exposes no point arithmetic and BouncyCastle is referenced only by the `.Native` builds, so the curve arithmetic is the module's own over `BigInteger` (no new dependency). Byte-exact against the node's 64 verification vectors and the signatures of the hybrid vectors (zero auxiliary randomness); the Tripwire key is re-derived from its rule.
+- **Fix sketch:** done. Limits carried as NL-1436.
+
+### NL-1432 SHRINCS: key generation, stateful and stateless signing, verification, and the never-reuse counter port
+- **Status:** fixed (4b3ce121)
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Domain/Crypto/Interfaces/{IShrincsService,IShrincsCounterStore}.cs`, `src/NLightning.Infrastructure.Bitcoin/Crypto/Shrincs/`
+- **Evidence:** Transcribed from the reference at `SHRINCS/shrincs-bip` `f6ec72bc` (the commit the node pins) and checked against the node's consensus verifier. `IShrincsService` has no method that takes a counter: a stateful signature claims it from an `IShrincsCounterStore`, which commits the claim before returning; the service refuses a counter out of range or not above those it already signed with. Stores: in memory, and a file store (temporary file, flush to disk, rename, exclusive lock file). Vectors: the node's 41 verifications, the hybrid vectors' stateful signatures, and the specification's `keygen.csv` and `signatures_valid.csv` regenerated to their published SHA-256 fingerprints.
+- **Fix sketch:** done. The uncached signer and the 2^16 tree cap are NL-1437; the database store is NL-1438.
+
+### NL-1433 P2MR scripts, bech32m v2 addresses, script tree, control block and signature message
+- **Status:** fixed (4b3ce121)
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Domain/Onchain/P2mr/`, `src/NLightning.Infrastructure.Bitcoin/P2mr/{P2mrSignatureHash,P2mrSigner,P2mrSpendVerifier}.cs`
+- **Evidence:** The 152 spends of the node's `p2mr_script_vectors.json` give the node's result under the consensus rules and under the standardness flags; the 8 hybrid vectors reproduce scripts, leaf hashes, control blocks, Merkle root, sighash and whole signatures. Single-leaf trees are refused (anyone can spend). NBitcoin 10.0.14 refuses witness version 2 addresses (`P2mrNBitcoinInteropTests`), so addresses use our own codec.
+- **Fix sketch:** done. The spend verifier covers the wallet's templates and the vectors' opcodes only; another opcode is `UnsupportedOpcode`.
+
+### NL-1434 P2MR wallet send and receive on SHRINCSNET: spend builder, network definition, console wallet
+- **Status:** fixed (74161dbb)
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/P2mr/P2mrSpendBuilder.cs`, `src/NLightning.Domain/Protocol/Constants/ShrincsNetConstants.cs`, `tools/NLightning.P2mrProbe/`
+- **Evidence:** Live on SHRINCSNET on 2026-12-09 without a local bitcoind: the faucet paid the tool's `tb1z` address (`ae574387...`, block 663), and spends through the SHRINCS leaf (`fcc7b0a0...`, 664), the SHRINCS + P-521 + secp256k1 leaf (`747a1b57...`, 664) and the P-521 + secp256k1 leaf (`0e9f3f5c...`, 665) confirmed; a three-input SHRINCS spend used counters 1 to 3 (`dc5a986c...`, 667). Full txids in the plan §6. The network name is registered only with experimental features allowed. The explorer's address endpoints timed out, so the tool keeps its own output record and checks every output against the raw transaction.
+- **Fix sketch:** done as a tool. A daemon preset is NL-1439.
+
+### NL-1435 Experimental P2MR channel type: design
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `docs/agents/P2MR_PQC_PLAN.md` §8
+- **Evidence:** Design only. Hard problems and proposals: funding as a 2-of-2 script leaf with a second leaf for closes; revocation by hash preimage over the existing shachain; one one-time key per commitment by dropping pre-signed HTLC transactions; stateful or stateless commitment signatures; variable-length signature TLVs; weights, trim thresholds and zero-fee v3 commitments; resolvers; what stays secp256k1.
+- **Fix sketch:** answer the plan's open questions 2 to 8 first; then a wave per layer (keys and scripts, engine, wire, resolvers) behind an experimental feature bit.
+
+### NL-1436 P-521 arithmetic is BigInteger-based: slow and not constant-time
+- **Status:** open
+- **Severity:** low
+- **Kind:** tech-debt
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/P521/P521Schnorr.cs`
+- **Evidence:** Verification takes about 40 ms and signing about 140 ms (the node: 0.9 ms). Secret multiplications run a fixed-length ladder, but `BigInteger` operations depend on the values and secrets cannot be wiped.
+- **Fix sketch:** a fixed-limb field implementation (Mersenne prime, 9 x 58-bit limbs) with complete formulas, or BouncyCastle in every build; decide before any use with value (plan open question 9).
+
+### NL-1437 The SHRINCS signer recomputes its trees for every signature and caps the stateful tree at 2^16
+- **Status:** open
+- **Severity:** low
+- **Kind:** tech-debt
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/Shrincs/Shrincs.cs` (`FxmssSign`, `XmssRootAndPath`)
+- **Evidence:** A stateful signature of a balanced tree of depth 16 takes 20 s and key generation 22 s; a stateless signature 1.0 s (`p2mr-probe bench`). Fine for a wallet with a small unbalanced tree, not for a channel that signs per update.
+- **Fix sketch:** cache the leaf layer (16 bytes per one-time key) or the upper levels at key generation, keep the top XMSS tree of the stateless path, and hash in parallel; measure before choosing stateful or stateless commitment signatures (plan §8.3).
+
+### NL-1438 No database-backed SHRINCS counter store under the node write fence
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Domain/Crypto/Interfaces/IShrincsCounterStore.cs`
+- **Evidence:** Only the in-memory and the file store exist. The node needs the claim committed in its database, checked by `INodeWriteFence` before the commit, never restored from a backup, and a `StatelessOnly` mark set by every restore path (plan §7). Nothing in the node signs with SHRINCS yet, so nothing is at risk today.
+- **Fix sketch:** table `ShrincsKeyCounters`, a repository behind the port forwarded by every `IUnitOfWork` wrapper (interface default throws), a conditional update through `FencedWrite`, migrations for the three providers; for channel keys the `(counter, sighash)` form of plan §8.3.
+
+### NL-1439 No daemon preset for SHRINCSNET, and NBitcoin refuses witness version 2 addresses
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Domain/Protocol/Constants/ShrincsNetConstants.cs`, `src/NLightning.Daemon/Extensions/NodeConfigurationExtensions.cs`
+- **Evidence:** `ShrincsNetConstants.Register` exists and is refused unless experimental features are allowed, but only the tool calls it: the daemon has no `--network shrincsnet` preset (it would run there as on any custom signet, with the fork's bitcoind and secp256k1 outputs). `BitcoinAddress.Create` throws on `tb1z` and `Script.GetDestinationAddress` returns null for a P2MR script, so `withdraw` and every address parser of the node refuse P2MR destinations.
+- **Fix sketch:** a preset like Mutinynet's gated on `Features:AllowExperimentalFeatures`; route address parsing through one helper that tries `P2mrAddress` on experimental networks.

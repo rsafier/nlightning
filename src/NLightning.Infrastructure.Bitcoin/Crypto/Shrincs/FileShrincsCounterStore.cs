@@ -88,8 +88,9 @@ public sealed class FileShrincsCounterStore : IShrincsCounterStore
         {
             try
             {
-                return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1,
-                                      FileOptions.DeleteOnClose);
+                // The lock file is never deleted: deleting it on close would let a waiter lock the unlinked file
+                // while a third process creates and locks a new one.
+                return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException) when (DateTime.UtcNow < deadline)
             {
