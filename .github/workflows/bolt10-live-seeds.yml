@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # net10.0 (LTS) and net11.0: the net11.0 target is built only by SDK 11 (src/Directory.Build.props), which
-      # global.json (rollForward latestMajor) picks when installed. Drop dotnet-quality once .NET 11 is GA.
+      # global.json (rollForward latestMajor) picks when installed (GA releases only: allowPrerelease is false).
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
@@ -27,7 +27,6 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-          dotnet-quality: preview
 
       - name: Build
         run: dotnet build --configuration Release -p:MSBuildWarningsAsMessages=MSB4121

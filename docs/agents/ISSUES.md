@@ -200,12 +200,12 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 
 | Status | critical | high | medium | low | Total |
 |---|---|---|---|---|---|
-| open | 0 | 0 | 2 | 116 | 118 |
+| open | 0 | 0 | 2 | 117 | 119 |
 | in-progress | 0 | 1 | 8 | 0 | 9 |
-| fixed | 15 | 78 | 287 | 545 | 925 |
+| fixed | 15 | 78 | 287 | 547 | 927 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **79** | **307** | **684** | **1085** |
+| **Total** | **15** | **79** | **307** | **687** | **1088** |
 
 ### Epics
 
@@ -7093,6 +7093,7 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 - **Blocks/Blocked-by:** Related NL-155
 - **Plan ref:** `NET11_PLAN.md` step 6
 - **Audit 2026-10-04:** `scripts/run-cluster.sh` always passes `-p:NltgTargetNet11=false`, so a net11.0 cluster run probably cannot build (not run).
+- **Update (2026-12-09, NL-1413):** .NET 11 is GA: `allowPrerelease` is false, the non-Docker tests ran on net11.0 with SDK 11.0.101 / runtime 11.0.1, and a self-contained net11.0 publish carries runtime 11.0.1. Still open here: the cluster suites on net11.0.
 
 ### NL-310 ChainMonitorPersistenceTests.Given_ReorgOfDepth2 failed once under load
 - **Status:** fixed (548ba85, 368a057)
@@ -11494,3 +11495,34 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Validation:** `dotnet list NLightning.sln package --vulnerable --include-transitive`: no vulnerable package in the 43 restored projects (the two Blazor projects are not in the Release restore); Release `--no-incremental` build 0 warnings.
 - **Blocks/Blocked-by:** Related NL-170, NL-1413
 - **Plan ref:** —
+
+### NL-1413 Move the repository from the .NET 11 release candidate to .NET 11 GA
+- **Status:** fixed (this commit)
+- **Severity:** low
+- **Kind:** tech-debt
+- **Location:** `global.json`, `.github/workflows/{dotnet,pr,dotnet.native,pr.native,bolt10-live-seeds}.yml`, `docs/agents/NET11_PLAN.md`, `CLAUDE.md`, `README.md`
+- **Evidence:** .NET 11.0.0 shipped 2026-11-10 and 11.0.1 / SDK 11.0.101 on 2026-12-08 (security); .NET 10 is at SDK 10.0.405 / runtime 10.0.16. `global.json` still allowed prereleases and five workflows installed SDK 11 with `dotnet-quality: preview`.
+- **Fix:** `global.json`: `allowPrerelease` false, `version` 10.0.100 and `rollForward` latestMajor kept (SDK 10 alone still builds net10.0; the newest GA SDK installed builds both frameworks; an installed release candidate or a later preview is no longer picked). net10.0 (LTS) stays the primary target and net11.0 the second. EF Core, Npgsql, EFCore.NamingConventions and Microsoft.Extensions stay on 10.0.x for both frameworks, although EF Core 11.0.1, Npgsql 11.0.0 and EFCore.NamingConventions 11.0.0 exist: the EF 11 packages target net11.0 only, so a move would mean a second EF major for one framework, with its own compiled models and tool; EF 10 is supported as long as .NET 10. CI installs SDK 11 without the preview quality. `dotnet-ef` 10.0.16 in the docs. SDK 11.0.101's formatter wanted one site re-indented (`VlsLightningSigner.FindWalletPath`, braces added, no behavior change).
+- **Validation:** see `NET11_PLAN.md` "GA move (2026-12-09)".
+- **Blocks/Blocked-by:** Related NL-300, NL-155, NL-1412
+- **Plan ref:** `NET11_PLAN.md` "GA move (2026-12-09)"
+
+### NL-1414 A provisioned TLS key that is not the certificate's key escapes as ArgumentException on the patched runtimes
+- **Status:** fixed (this commit)
+- **Severity:** low
+- **Kind:** bug
+- **Location:** `src/NLightning.Daemon/Provisioning/ProvisionedSecretsReader.cs` (`ReadTls`)
+- **Evidence:** Found by the NL-1413 test run on runtime 10.0.16: `ProvisionedSecretsTests.Given_AMalformedSecret_When_Read_Then_ItIsRefusedByNameWithoutItsValue(kind: "tls-key-mismatch")` fails, because `X509Certificate2.CreateFromPem` now throws `ArgumentException` ("The provided key does not match the public key for this certificate") from `CopyWithPrivateKey` for an EC key of another pair; `ReadTls` caught only the `CryptographicException` the test was written against (earlier runtimes), so a locked start's refusal lost its `secrets.<name>.key` message (the exception text holds no key material).
+- **Fix:** `ReadTls` maps both exception types to the same `InvalidDataException`. The test passes on net10.0 (10.0.16) and net11.0 (11.0.1).
+- **Blocks/Blocked-by:** Related NL-1352, NL-1413
+- **Plan ref:** —
+
+### NL-1415 Two tests failed once in the loaded net11.0 full run and pass alone
+- **Status:** open
+- **Severity:** low
+- **Kind:** test
+- **Location:** `test/NLightning.Domain.Tests/Routing/GraphPathfinderTests.cs` (`Given_FiftyThousandChannelGraph_When_Finding_Then_ItIsFast`), `test/NLightning.LndGrpc.Tests/StopAssertions.cs` (`LndGrpcWave3HostTests.Given_AnInterceptorHoldingAForward_When_TheNodeStops_Then_TheStreamEndsAndTheForwardResumes`)
+- **Evidence:** NL-1413 full net11.0 run (SDK 11.0.101, runtime 11.0.1, every test project at once): the pathfinder's wall-clock limit failed with "3818 ms for 20 queries", and the stop assertion saw `StatusCode.Internal` where it expects `Unavailable` with the shutting-down detail. Both classes pass alone on net10.0 and net11.0 (44/44 and 116/116), and neither failed in the net10.0 full run. In the same run `FinancialHeldOutsideTests.Given_AWithdrawalToColdStorageAndTheDepositBack_*` failed once and passed alone (the class of NL-1188).
+- **Fix sketch:** Replace the pathfinder's wall-clock limit with its adjacency-scan count (already printed), or move it to the serial collection; for the stop assertion find which exception the client reads when the listener closes under load on net11.0 before treating `Internal` as acceptable.
+- **Blocks/Blocked-by:** Related NL-1413, NL-1188
+- **Plan ref:** `NET11_PLAN.md` "GA move (2026-12-09)"

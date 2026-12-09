@@ -77,8 +77,8 @@ public sealed class CashuPaymentProcessorHostTests
 
             // Assert
             Assert.Equal("sat", good.Unit);
-            Assert.Equal(StatusCode.Unavailable, none.StatusCode);
-            Assert.Equal(StatusCode.Unavailable, other.StatusCode);
+            AssertRefusedAtTls(none);
+            AssertRefusedAtTls(other);
         }
         finally
         {
@@ -110,7 +110,7 @@ public sealed class CashuPaymentProcessorHostTests
 
             // Assert
             Assert.Equal("sat", good.Unit);
-            Assert.Equal(StatusCode.Unavailable, none.StatusCode);
+            AssertRefusedAtTls(none);
         }
         finally
         {
@@ -193,6 +193,17 @@ public sealed class CashuPaymentProcessorHostTests
         services.AddSingleton<CdkPaymentProcessorService>();
         services.AddSingleton<CashuPaymentProcessorHost>();
         return services.BuildServiceProvider();
+    }
+
+    // The server refuses the client: the client sees a dropped connection (Unavailable) or, where the refusal arrives
+    // inside the handshake (.NET 11 on macOS), a failed TLS handshake, which Grpc.Net.Client reports as Internal
+    private static void AssertRefusedAtTls(RpcException refused)
+    {
+        var handshakeFailed = false;
+        for (var e = refused.Status.DebugException; e is not null; e = e.InnerException)
+            handshakeFailed |= e is System.Security.Authentication.AuthenticationException;
+        Assert.True(refused.StatusCode == StatusCode.Unavailable
+                 || (refused.StatusCode == StatusCode.Internal && handshakeFailed), refused.ToString());
     }
 
     private static X509Certificate2 Authority(string name)

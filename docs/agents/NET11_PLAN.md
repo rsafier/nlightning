@@ -3,6 +3,44 @@
 > Research run on 2026-09-25 against `wip/fafo` @ `b38ec28` with SDK `11.0.100-rc.1.26425.128` on a throwaway copy.
 > **Implemented in ABCD wave 4, lane W4-C** (branch `wip/fafo-w4-w4c-dotnet11-s1`, from `b77481f`); see "As built" first.
 > The research sections below are kept as they were written, with notes where the implementation differs.
+> **.NET 11 is GA since 2026-11-10**: the current state is "GA move" below; the sections after it are the release-candidate record.
+
+## GA move (2026-12-09, NL-1413, with the advisories fix NL-1412)
+
+.NET 11.0.0 shipped on 2026-11-10; 11.0.1 / SDK 11.0.101 (2026-12-08) and .NET 10.0.16 / SDK 10.0.405 are security
+releases. The repository left the release candidate:
+
+| Piece | Now |
+|---|---|
+| `global.json` | `version 10.0.100`, `rollForward latestMajor`, **`allowPrerelease false`**. SDK 10 alone still builds net10.0; the newest installed GA SDK (11 today) builds both frameworks; an installed release candidate (11.0.100-rc.1 is still on some machines) or a later preview is never picked. The floor stays 10.0.100 so that no machine or image is locked out by a patch number, but **release binaries must be published with a patched SDK (10.0.405 / 11.0.101 or later)**: a self-contained publish carries the SDK's runtime. Caveat kept: `latestMajor` will pick SDK 12 once its GA is installed. |
+| Target frameworks | Unchanged: net10.0 (LTS, to November 2028) is the primary target, net11.0 (STS) the second, gated on the SDK. |
+| EF Core | **Stays on 10.0.x for both frameworks** (10.0.16). EF Core 11.0.1, Npgsql.EntityFrameworkCore.PostgreSQL 11.0.0 and EFCore.NamingConventions 11.0.0 exist now, but the EF 11 packages target net11.0 only: moving would put a second EF major on one framework, with its own compiled models, tool version and query behaviour, while net10.0 stays the primary target. EF 10 is supported as long as .NET 10. Revisit when net10.0 stops being the primary target, or for the NativeAOT daemon (NL-708). |
+| Packages | Microsoft.Extensions.* and EF Core 10.0.12 -> 10.0.16, `System.Security.Cryptography.Xml` pin 10.0.12 -> 10.0.16, Npgsql and Npgsql.EntityFrameworkCore.PostgreSQL 10.0.3 -> 10.0.4, the Blazor test projects' ASP.NET Core packages 10.0.5 -> 10.0.16. The SQLitePCLRaw 2.1.12 pin is gone (EF Core Sqlite 10.0.16 asks for 2.1.14). gRPC (Grpc.* 2.76.0, Google.Protobuf 3.34.0) is unchanged: no advisory, no patch release in its line, and Grpc.Tools decides the protoc the build runs. |
+| dotnet-ef | 10.0.16 (`dotnet tool install --global dotnet-ef --version 10.0.16`). The compiled models carry `ProductVersion` 10.0.16; no migration. |
+| CI | The five workflows that install SDK 11 no longer ask for `dotnet-quality: preview`. |
+
+### Verification (macOS arm64, SDK 11.0.101, runtimes 10.0.16 and 11.0.1)
+- Release `--no-incremental`: 0 warnings, 0 errors, no NU19xx; Release.Native: 0 warnings; `dotnet format --verify-no-changes`: clean
+  after one re-indented site SDK 11.0.101's formatter wanted (`VlsLightningSigner.FindWalletPath`).
+- `dotnet list package --vulnerable --include-transitive`: nothing.
+- Non-Docker tests, 19,199 per framework: net10.0 19,190 passed, 6 skipped, 3 failed (one real, NL-1414, fixed; the known
+  load flakes NL-729 and NL-1093, green alone); net11.0 19,186 passed, 6 skipped, 7 failed, each green after the fixes
+  below or alone.
+- `dotnet publish src/NLightning.Daemon -c Release -f net11.0 -r osx-arm64 --self-contained`: works, the runtimeconfig
+  names Microsoft.NETCore.App and Microsoft.AspNetCore.App 11.0.1.
+
+### Runtime differences the run found
+- **Runtime 10.0.16 and 11.0.1:** `X509Certificate2.CreateFromPem` with an EC key of another pair throws `ArgumentException`
+  where our reader expected a `CryptographicException` (NL-1414, fixed in `ProvisionedSecretsReader.ReadTls`).
+- **net11.0 on macOS:** a client certificate the server refuses now fails the client's TLS handshake
+  (`AuthenticationException`, which Grpc.Net.Client reports as `Internal`); on net10.0 the client saw a dropped connection
+  (`Unavailable`). The servers refuse the client either way; the three tests that pinned `Unavailable` accept both
+  (`HostedClientCredentialTests`, `CashuPaymentProcessorHostTests`).
+- **net11.0:** a `double` converts to `decimal` exactly (known since NL-1087; product code reads bitcoind numbers through
+  `BitcoinChainService.ReadDecimal`). One test still used `Value<decimal>()` (`BitcoinChainServiceRawPackageTests`).
+- Load flakes seen once each on net11.0, green alone (NL-1415, NL-1188): `GraphPathfinderTests.Given_FiftyThousandChannelGraph_*` (a time
+  limit), `FinancialHeldOutsideTests.Given_AWithdrawalToColdStorageAndTheDepositBack_*`,
+  `LndGrpcWave3HostTests.Given_AnInterceptorHoldingAForward_When_TheNodeStops_*` (`Internal` instead of `Unavailable`).
 
 ## As built (W4-C)
 
@@ -40,7 +78,7 @@ User decision: **drop .NET 9 entirely**; multi-target `net10.0;net11.0`, with ne
 - Update (batch 10, lane aot, NL-338/NL-300): the NativeAOT compile failure (CS9035 on `BitcoinOptions`, SYSLIB1100/1101 on `NodeOptions`) is fixed and the trim/AOT analyzers are clean with `-p:PublishAot=true` on SDK 10.0.103 (net10.0) and SDK 11 rc.1 (net11.0); SDK 11 builds the whole solution for net10.0 and net11.0 without warnings; `IStartupValidator` is obsolete on net11.0 (SYSLIB0066), so `--check-config` uses `IAsyncStartupValidator` there. `scripts/aot-smoke.sh --emulate` passes on both SDKs (net10.0 and net11.0). A real `dotnet publish` was not run by the lane (agent sessions here may not run `dotnet publish`); CI's native workflows now publish and smoke linux-x64. The AOT daemon cannot run the node until EF Core runs without dynamic code (NL-708). See CLAUDE.md "NativeAOT".
 - Update (batch 11, lane aot-ef, NL-708): EF Core compiled models for the three providers (`Persistence/CompiledModels/`, `scripts/optimize_model.sh`, guard `CompiledModelTests`), used under NativeAOT; precompiled queries are not possible yet with EF 10 on our repositories (`optimize_model.sh --check-queries`), so the AOT daemon still stops before the node starts. A real `dotnet publish -r osx-arm64` ran this time (2026-10-02, Xcode 26.3): with SDK 10.0.103 (ILCompiler 10.0.3) the ILCompiler finishes but Apple's ld asserts ("too many large addends", NL-750); with SDK 11 rc.1 (`DOTNET=/usr/local/share/dotnet/dotnet scripts/aot-smoke.sh`, ILCompiler 10.0.12 for net10.0) it links (daemon 89 MB, client 13 MB) and the smoke passes 7/7. The ILCompiler reports about 100 trim/AOT warnings the analyzer build does not (74 IL2026 and others) plus about 3,900 IL3050 in the generated compiled models (NL-752).
 - Package bumps owned by W4-A: EF Core 10.0.12, Npgsql 10.0.3, Npgsql.EFCore 10.0.3.
-- After GA: `allowPrerelease: false` in `global.json`, drop `dotnet-quality: preview` in CI. Revisit EF 11 when EFCore.NamingConventions 11 ships.
+- After GA: done on 2026-12-09, see "GA move" (EF stays on 10.x by decision; EFCore.NamingConventions 11.0.0 has shipped).
 - The SDK 11 rc.1 symlinked-path `CopyToOutputDirectory` regression (below) was not reproduced here (built from the real path only); still worth reporting upstream.
 - Behaviour differs per TFM: `IHost.RunAsync` throws on a failed BackgroundService on net11.0 (exit 1) but not on net10.0 (exit 0).
 
