@@ -74,6 +74,11 @@
     <Content Include="Crypto\SilentPayments\Vectors\*.json" CopyToOutputDirectory="PreserveNewest"/>
   </ItemGroup>
 
+  <!-- P2MR / SHRINCS / P-521 vectors of the SHRINCSNET Bitcoin Core fork (verbatim; README has the commit) -->
+  <ItemGroup>
+    <Content Include="P2mr\Vectors\*.json" CopyToOutputDirectory="PreserveNewest"/>
+  </ItemGroup>
+
   <ItemGroup>
     <Content Include="Wallet\Fixtures\*.json" CopyToOutputDirectory="PreserveNewest"/>
   </ItemGroup>

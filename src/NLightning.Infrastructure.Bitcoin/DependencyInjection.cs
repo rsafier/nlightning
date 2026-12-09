@@ -10,6 +10,8 @@ using Builders;
 using Builders.Interfaces;
 using Crypto.Functions;
 using Crypto.Musig2;
+using Crypto.P521;
+using Crypto.Shrincs;
 using Domain.Bitcoin.Interfaces;
 using Domain.Bitcoin.Wallet.Interfaces;
 using Domain.Channels.KeyIndexes;
@@ -19,6 +21,7 @@ using Domain.Node.Interfaces;
 using Domain.Node.Options;
 using Domain.Offers.Interfaces;
 using Domain.Onchain.Interfaces;
+using Domain.Onchain.P2mr;
 using Domain.Protocol.Interfaces;
 using Domain.Protocol.Onion.Interfaces;
 using Gossip;
@@ -29,6 +32,7 @@ using Onion;
 using Onion.OnionMessages;
 using Onion.RouteBlinding;
 using Onion.Trampoline;
+using P2mr;
 using Services;
 using Signers;
 using Wallet;
@@ -82,6 +86,10 @@ public static class DependencyInjection
         services.AddSingleton<IHtlcTransactionBuilder, HtlcTransactionBuilder>();
         services.AddSingleton<IKeyDerivationService, KeyDerivationService>();
         services.AddSingleton<IMusig2Service, Musig2Service>(); // BIP 327 MuSig2 (simple taproot channels, NL-877 T0)
+        // Experimental P2MR / post-quantum signature library code (NL-1430): pure services, used by nothing in the node.
+        services.AddSingleton<IP521SchnorrService, P521SchnorrService>();
+        services.AddSingleton<IShrincsService, ShrincsService>();
+        services.AddSingleton<IP2mrSigner, P2mrSigner>();
         services.AddSingleton<IPerCommitmentSecretVerifier, PerCommitmentSecretVerifier>();
         services.AddSingleton<ISecp256K1Math, Secp256K1Math>();
         services.AddSingleton<ISphinxService, SphinxService>();
