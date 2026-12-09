@@ -28,6 +28,9 @@ releases. The repository left the release candidate:
   below or alone.
 - `dotnet publish src/NLightning.Daemon -c Release -f net11.0 -r osx-arm64 --self-contained`: works, the runtimeconfig
   names Microsoft.NETCore.App and Microsoft.AspNetCore.App 11.0.1.
+- Cluster (net10.0, built by SDK 11.0.101, runtime 10.0.16): `scripts/run-cluster.sh --matrix lnd,postgres,cln -j 6`:
+  postgres 45/45 and cln 91/91 green, lnd rerun-green (`MultiNodeHarnessTests` and `BarkWalletFlowTests` failed once
+  while a NativeAOT publish ran on the same machine and passed alone), 0 failed.
 
 ### Runtime differences the run found
 - **Runtime 10.0.16 and 11.0.1:** `X509Certificate2.CreateFromPem` with an EC key of another pair throws `ArgumentException`
@@ -41,6 +44,16 @@ releases. The repository left the release candidate:
 - Load flakes seen once each on net11.0, green alone (NL-1415, NL-1188): `GraphPathfinderTests.Given_FiftyThousandChannelGraph_*` (a time
   limit), `FinancialHeldOutsideTests.Given_AWithdrawalToColdStorageAndTheDepositBack_*`,
   `LndGrpcWave3HostTests.Given_AnInterceptorHoldingAForward_When_TheNodeStops_*` (`Internal` instead of `Unavailable`).
+
+### NativeAOT re-check at GA (NL-708, NL-709, NL-750, NL-752)
+- Real osx-arm64 publishes work on both GA toolchains: `scripts/aot-smoke.sh --framework net11.0` on SDK 11.0.101 and
+  `--framework net10.0` on SDK 10.0.405 alone, 7/7 each (NL-750, the SDK 10.0.103 link failure, is gone).
+- **The AOT daemon still cannot run the node, and EF Core 11 GA does not change that.** A throwaway tree on net11.0 with
+  EF Core 11.0.1 (Npgsql EF 11.0.0, EFCore.NamingConventions 11.0.0, dotnet-ef 11.0.1) compiles unchanged and
+  regenerates the compiled models, but query precompilation refuses the same 322 repository queries as EF Core 10.0.16
+  (225 dynamic LINQ, 84 captured parameters, 7 unknown identifiers, 3 query syntax, 2 DbSet locals, 1 argument types),
+  all or nothing, one provider per assembly. The work left is ours (fixed-shape queries, a SQLite-only AOT build, a
+  migration path without `Migrate`), not EF's; details in NL-708.
 
 ## As built (W4-C)
 
