@@ -8,6 +8,9 @@ namespace NLightning.Domain.Crypto.Interfaces;
 /// </summary>
 public interface IP521SchnorrService
 {
+    /// <summary>A new 66-byte secret key from the system's secure random source.</summary>
+    byte[] GenerateSecretKey();
+
     /// <summary>The 66-byte x-only public key of a 66-byte secret key.</summary>
     /// <exception cref="ArgumentException">The secret key is not 66 bytes or not in [1, n-1].</exception>
     byte[] GetPublicKey(ReadOnlySpan<byte> secretKey);

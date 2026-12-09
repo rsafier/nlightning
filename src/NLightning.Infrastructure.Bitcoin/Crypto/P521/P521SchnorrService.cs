@@ -11,6 +11,22 @@ using Domain.Crypto.Interfaces;
 internal sealed class P521SchnorrService : IP521SchnorrService
 {
     /// <inheritdoc/>
+    public byte[] GenerateSecretKey()
+    {
+        // 512 bits reduced into [1, n-1] through 1,024 bits of hash output: no measurable bias.
+        Span<byte> seed = stackalloc byte[64];
+        RandomNumberGenerator.Fill(seed);
+        try
+        {
+            return P521Schnorr.SecretKeyFromSeed(seed);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+        }
+    }
+
+    /// <inheritdoc/>
     public byte[] GetPublicKey(ReadOnlySpan<byte> secretKey) => P521Schnorr.GetPublicKey(secretKey);
 
     /// <inheritdoc/>

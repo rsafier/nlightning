@@ -49,6 +49,20 @@ public static class DependencyInjection
     /// </summary>
     /// <param name="services">The IServiceCollection to add services to.</param>
     /// <returns>The same service collection so that multiple calls can be chained.</returns>
+    /// <summary>
+    /// The experimental P2MR / post-quantum services (NL-1430, <c>docs/agents/P2MR_PQC_PLAN.md</c>): P-521 Schnorr,
+    /// SHRINCS, the hybrid combiner and the P2MR spend builder. Pure library code with no dependency on the node;
+    /// <see cref="AddBitcoinInfrastructure"/> registers them too.
+    /// </summary>
+    public static IServiceCollection AddP2mrServices(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IP521SchnorrService, P521SchnorrService>();
+        services.TryAddSingleton<IShrincsService, ShrincsService>();
+        services.TryAddSingleton<IP2mrSigner, P2mrSigner>();
+        services.TryAddSingleton<P2mrSpendBuilder>();
+        return services;
+    }
+
     public static IServiceCollection AddBitcoinInfrastructure(this IServiceCollection services)
     {
         services.AddSilentPaymentBitcoinServices();
@@ -86,10 +100,7 @@ public static class DependencyInjection
         services.AddSingleton<IHtlcTransactionBuilder, HtlcTransactionBuilder>();
         services.AddSingleton<IKeyDerivationService, KeyDerivationService>();
         services.AddSingleton<IMusig2Service, Musig2Service>(); // BIP 327 MuSig2 (simple taproot channels, NL-877 T0)
-        // Experimental P2MR / post-quantum signature library code (NL-1430): pure services, used by nothing in the node.
-        services.AddSingleton<IP521SchnorrService, P521SchnorrService>();
-        services.AddSingleton<IShrincsService, ShrincsService>();
-        services.AddSingleton<IP2mrSigner, P2mrSigner>();
+        services.AddP2mrServices(); // experimental post-quantum library code, used by nothing in the node (NL-1430)
         services.AddSingleton<IPerCommitmentSecretVerifier, PerCommitmentSecretVerifier>();
         services.AddSingleton<ISecp256K1Math, Secp256K1Math>();
         services.AddSingleton<ISphinxService, SphinxService>();

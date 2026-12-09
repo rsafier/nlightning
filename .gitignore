@@ -530,3 +530,6 @@ lnc-state/
 # Local LND REST gateway binary and generated listener certificate
 /tools/lnd-rest/nltg-lnd-rest
 lnd-rest-tls/
+
+# The P2MR probe tool's key and SHRINCS counter state (tools/NLightning.P2mrProbe): never committed
+.p2mr-probe/
