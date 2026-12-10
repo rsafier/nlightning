@@ -53,6 +53,7 @@ internal static class P521Schnorr
     private static readonly byte[] s_auxTag = TagHash("P521Schnorr/aux");
     private static readonly byte[] s_nonceTag = TagHash("P521Schnorr/nonce");
     private static readonly byte[] s_challengeTag = TagHash("P521Schnorr/challenge");
+    private static readonly byte[] s_keygenTag = TagHash("P521Schnorr/keygen");
 
     /// <summary>A point in Jacobian coordinates; <c>Z = 0</c> is the point at infinity.</summary>
     private readonly record struct Point(BigInteger X, BigInteger Y, BigInteger Z)
@@ -84,6 +85,30 @@ internal static class P521Schnorr
         var d = ToInteger(wide) % (s_n - 1) + 1;
         CryptographicOperations.ZeroMemory(wide);
         CryptographicOperations.ZeroMemory(input);
+        return ToBytes(d);
+    }
+
+    /// <summary>
+    /// The key derivation of the reference wallet's P-521 crate (<c>SecretKey::from_seed</c>):
+    /// <c>d = int(hash_"P521Schnorr/keygen"(0x00 || seed) || hash_"P521Schnorr/keygen"(0x01 || seed)) mod n</c>,
+    /// with the SHA-512 tagged hash. A zero result (never seen for a hash) is refused.
+    /// </summary>
+    public static byte[] SecretKeyFromSeedTagged(ReadOnlySpan<byte> seed)
+    {
+        byte[] zero = [0];
+        byte[] one = [1];
+        var hi = TaggedHash(s_keygenTag, zero, seed);
+        var lo = TaggedHash(s_keygenTag, one, seed);
+        var wide = new byte[hi.Length + lo.Length];
+        hi.CopyTo(wide, 0);
+        lo.CopyTo(wide, hi.Length);
+        var d = ToInteger(wide) % s_n;
+        CryptographicOperations.ZeroMemory(wide);
+        CryptographicOperations.ZeroMemory(hi);
+        CryptographicOperations.ZeroMemory(lo);
+        if (d.IsZero)
+            throw new CryptographicException("The seed derives the zero scalar");
+
         return ToBytes(d);
     }
 

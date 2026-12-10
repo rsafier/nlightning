@@ -1,7 +1,7 @@
 # P2MR and post-quantum signatures (SHRINCSNET): plan and spike record
 
 Epic **NL-1430**. Status: P0, P1 and P2 built as experimental library code and a console tool (wave `p2mr-spike`,
-2026-12-09); P3 is a design section only; an isolated experimental peer interoperates with py-pqln, an independent
+2026-12-09), the wallet as a hierarchical one with fresh addresses (§12); P3 is a design section only; an isolated experimental peer interoperates with py-pqln, an independent
 prototype of SHRINCS channels (§9). Nothing here is used by the node, and nothing is on by default.
 
 ## 1. What SHRINCSNET is
@@ -181,8 +181,11 @@ leaves: SHRINCS 0x01, hybrid 0x07, ECC 98-byte key). No local bitcoind: faucet a
 | Explicit **stateless** send through the SHRINCS leaf: two 5,778-byte signatures, 3,129 vB, no counter touched | `024c5209379c1b58879ad4d982a2d43010cf2a7849e84976b2b55ea3c59b12b3` | accepted by the mempool when recorded |
 | After the last code change: ECC leaf again, and the hybrid leaf at counter 1 (761-byte signature) | `0d30bd4c323950cf69aa3adca9d2e88c94dd1e87488842b127253844f9947654`, `29d3e4e4493892569d7a9afea6a3980649bbe69e1ad6f2c3483bd695315bb9f4` | accepted by the mempool when recorded |
 
+This address is retired: its coins moved to the hierarchical wallet of §12 (§12.6).
+
 Finding: the explorer's address endpoints (`/address/<addr>`, `/utxo`, `/txs`, `/scripthash/...`) timed out on
-that day while transaction endpoints answered in 5 to 15 s. The tool therefore keeps its own record of outputs
+that day while transaction endpoints answered in 5 to 15 s (they answered in under a second later the same day,
+and the wallet of §12 uses them). The tool therefore keeps its own record of outputs
 (`coins.json`: learned from the faucet's txid, `import --txid`, and its own change) and never trusts a listing: an
 output is used only when the raw transaction served under its id hashes to that id and pays the wallet's script.
 
@@ -564,6 +567,7 @@ one stateful SHRINCS and one P-521 signature per side, byte for byte.
 | P2 wallet | built as a tool (NL-1434) | spend builder, network constants, `p2mr-probe`, live proof; follow-ups NL-1436..NL-1439 |
 | P3 channel type | design (NL-1435) | §8; not scheduled |
 | py-pqln interop | built (NL-1440..NL-1442) | §9: design record, the compatible peer `tools/NLightning.Pqln`, vector tests and the regtest interop harness; follow-ups NL-1443, NL-1444 |
+| Hierarchical wallet | built (NL-1446) | §12: one seed, a new address per receive and change, counters after a restore, ECC exposure and sweep, live proof; follow-ups NL-1447, NL-1448 |
 
 ## 11. Open questions
 
@@ -586,3 +590,172 @@ one stateful SHRINCS and one P-521 signature per side, byte for byte.
    take BouncyCastle for all builds?
 10. **Node on SHRINCSNET**: a daemon preset (`--network shrincsnet`, as Mutinynet) needs the fork's bitcoind;
     worth it before P3 starts?
+
+## 12. The hierarchical wallet (NL-1446)
+
+The single-address probe of §6 reused one address and kept three random key sets in a file. This is its
+replacement: `Infrastructure.Bitcoin/P2mr/Wallet/` (library, experimental, used by nothing in the node) and the
+`wallet-*` commands of `tools/NLightning.P2mrProbe`. One seed, a new address for every receive and every change
+output, and counters that are never guessed.
+
+### 12.1 Key derivation (scheme version 1)
+
+The master seed is 32 to 64 random bytes and is used as a BIP 32 seed (`HMAC-SHA512("Bitcoin seed", seed)`), so the
+hierarchy is HMAC-SHA512 at every step. Every secret of the address `(account, chain, index)` comes from the private
+key `k` (32 bytes) of an all-hardened path:
+
+```
+m / 360' / coin' / account' / chain' / index' / role'
+```
+
+- `360'`: the purpose step the reference wallet's examples use for hash-based keys. `coin'` is `1'` on every test
+  network. `chain'` is `0'` for receive and `1'` for change.
+- `role'` separates the six secrets of one address:
+
+| role | Secret | Derived from `k` as |
+|---|---|---|
+| `0'` | SHRINCS key of the SHRINCS-only leaf | key generation seed = first 48 bytes of `HMAC-SHA512(key = "bdk SHRINCS seed", msg = k)` |
+| `1'` | SHRINCS key of the hybrid leaf | the same, from its own `k` |
+| `2'` | P-521 key of the hybrid leaf | `int(H(0x00 ‖ k) ‖ H(0x01 ‖ k)) mod n`, `H` = SHA-512 tagged `P521Schnorr/keygen`; zero refused |
+| `3'` | secp256k1 key of the hybrid leaf | `k` itself |
+| `4'` | P-521 key of the ECC leaf | as `2'` |
+| `5'` | secp256k1 key of the ECC leaf | `k` itself |
+
+- The 48-byte SHRINCS seed is `sk_seed ‖ sk_prf ‖ pk_seed` (16 bytes each), the draft's key generation input. The
+  structure is **unbalanced, depth 8**, and is part of the scheme because the public key depends on it: 9 stateful
+  signatures (548 bytes first, about 16 more each time), then the stateless path. An address signs a handful of times at most.
+- No secret is shared by two leaves or two indexes: every role and every index has a hardened child of its own.
+  (The probe's version 1 key file shared one P-521 and one secp256k1 key between its hybrid and ECC leaf; that key
+  set is retired, §12.6.)
+- An address is the tree `[SHRINCS-only leaf, hybrid leaf (type 0x07), ECC leaf (98-byte key)]`, or the first two
+  only (§12.4). Both forms use the same keys and give different addresses.
+
+**Where it comes from.** `bdk-dev` (`88a2202a`) has the two primitives and nothing else: `shrincs::seed_from_xprv`
+(the HMAC label and the 48-byte cut above, with the advice to use an all-hardened path such as `m/360'/0'/0'`) and
+`p521::SecretKey::from_seed` (the tagged hash above). Both say "specific to this crate". It defines no layout
+for accounts, chains, indexes or leaves, and `rust-miniscript-dev` derives nothing. So the primitives match the
+reference wallet and **the path layout below `360'` is NLightning's own**. The reference has no fixed vectors for
+either primitive: the match is by reading its code, and a test recomputes both formulas independently.
+
+**Vectors** (seed `000102…1f`, coin 1, account 0; fingerprint = first 4 bytes of SHA-256 of the leaf's public key;
+generated by our code, so they pin the scheme and do not prove it):
+
+| chain / index | SHRINCS leaf | hybrid leaf | ECC leaf | address with the ECC leaf |
+|---|---|---|---|---|
+| 0 / 0 | `1301dc07` | `3bfc10b7` | `53141250` | `tb1z84sg8rk7tv5q3z33txdz0xdarnh8gfuj2rw3naezcszyzyryaesqn8jsk5` |
+| 0 / 1 | `0e97d84a` | `e46727ee` | `fcc55d94` | `tb1z8enzcxer7n5pydjurum8aqw2tvvs4edwlf6uh47v20csl03tcgns7s27fc` |
+| 1 / 0 | `7c93940c` | `85cbd667` | `d060cbfd` | `tb1zcfz0mt3l8vejynr8zya4lxtrsl5pga83h7ne75ge8qepnle9h0lqhmfnhr` |
+
+`P2mrKeyDerivationTests` also pins the addresses without the ECC leaf.
+
+### 12.2 Addresses and coin selection
+
+- Every receive and every change output gets the next index of its chain. The index is saved (as a stateless-only
+  address) before the address is returned; then its two SHRINCS keys are recorded in the counter journal and the
+  address becomes stateful. A crash in between loses an index or leaves a stateless-only address, never a repeat.
+- A spend takes **whole addresses**: all outputs of one tree together, exposed addresses first, then the largest,
+  until the amount and fee are covered. Change goes to a new change address, taken only when there is change.
+- Inputs of several trees are signed in one transaction by `P2mrWalletSpendBuilder`, each with its own keys and
+  leaf. The capacity of every SHRINCS key is checked over all of its inputs before the first counter is claimed; a
+  key that runs out signs the rest statelessly.
+- The signed bytes are saved before they are sent. A refused or lost broadcast is repeated with the same bytes by
+  the next sync, and its inputs stay held until the chain source has seen the spend.
+
+### 12.3 Counters after a restore
+
+Backup is the **seed file only**. The counter journal and `wallet.json` are never copied or restored: a copied
+journal is the reuse this wallet exists to prevent.
+
+A restore (`wallet-restore`, into an empty directory) scans both chains, both address forms, until 20 indexes in a
+row have no history (confirmed or mempool). Then:
+
+- every address found is **stateless-only**, for good: its counters are unknown;
+- every index below the **horizon** (the end of the scanned range, last used + gap) is stateless-only too, used or
+  not. This is stricter than "used keys only": the old wallet may have handed out an address that was not paid
+  yet, and may even have signed for an output that never confirmed;
+- new addresses start at the horizon, are recorded in a new journal, and sign statefully from 0;
+- `wallet-sweep --kind stateless` rotates the old funds to a fresh address with stateless signatures.
+
+A key the journal does not know, or a missing journal, is an error (`ShrincsStateException`), never counter 0. The
+wallet only signs statelessly where its own state file says the address is stateless-only, or when asked to.
+
+**After a restore the old directory must never sign again.** Two directories that each believe an index is fresh
+would use its one-time keys twice. `wallet-retire` writes a `RETIRED` marker, and a retired directory never opens.
+The restore's safety also rests on the chain source telling the truth about history (NL-1447).
+
+### 12.4 ECC keys: exposure, and whether to keep the ECC leaf
+
+A spend through the SHRINCS-only leaf publishes that leaf and the hashes of its siblings: no elliptic-curve key.
+The wallet uses it by default.
+
+- A **hybrid-leaf** spend publishes that leaf's P-521 and secp256k1 keys. The leaf still needs its SHRINCS
+  signature, so the address is no weaker than through its SHRINCS-only leaf. Recorded (`HybridKeysRevealed`), not
+  swept.
+- An **ECC-leaf** spend publishes the two keys that alone spend every other output of that address. The address is
+  marked `EccLeafRevealed` in the state file **before anything is signed**, the send reports the sibling outputs,
+  `wallet-status` keeps reporting them, and `wallet-sweep --kind exposed` moves them through the SHRINCS leaf to a
+  new address. Whole-address spending means there is normally no sibling; one appears when an address is paid again
+  later, or when single outputs are chosen by hand (`--coins`). A restore reads the exposure back from the
+  witnesses of the address's past spends.
+- Because keys are per index and per leaf, an exposed address says nothing about any other address.
+
+**Keep the ECC leaf by default; allow leaving it out per address** (`wallet-receive --no-ecc-leaf`).
+
+- For keeping it: it costs little until used (at most one more 32-byte hash in the control block of another leaf). It
+  is the only spending path that stays if SHRINCS, a draft, turns out to be broken or mis-implemented before a
+  quantum computer exists. It is 197 bytes of signature against 549, and consensus retires it at the Tripwire.
+- Against: an unused ECC leaf is a hidden hash and exposes nothing, so the risk is only in **using** it. A wallet
+  that never intends to can leave it out and lose nothing but the fallback.
+- So the leaf stays, the wallet never picks it on its own, and using it is an explicit `--leaf ecc` that flags the
+  address. A restore scans both address forms, so the choice needs no backup.
+
+### 12.5 Files
+
+`~/.nltg/shrincsnet-wallet/` by default (`--wallet-dir`), outside any repository, directory mode 0700:
+
+| File | Content | Lose it |
+|---|---|---|
+| `seed` | the master seed, hex, 0600 (refused when readable by others) | the funds |
+| `shrincs-counters.state` | the counter journal of §7, one line per key and per claim | every address becomes stateless-only: restore into a new directory |
+| `wallet.json` | addresses (public), the output cache, pending spends, the horizon | restore into a new directory |
+| `wallet.lock` | held for the life of the process: a second process is refused | nothing |
+| `RETIRED` | present once the seed was restored elsewhere | - |
+
+The seed is not encrypted (a test-coin tool; NL-1448).
+
+### 12.6 Migration of the probe wallet
+
+`wallet-migrate-probe` swept the probe's address `tb1zukf3…crt7a` (6 outputs) into the new wallet's first receive
+address through the probe's SHRINCS-only leaf, with the probe's own journal used where it was (counters 4 to 9).
+Nothing of `.p2mr-probe/` was copied. The directory is kept and marked `RETIRED` once the sweep confirmed; its
+`address` and `faucet` commands now refuse.
+
+### 12.7 Live proof on SHRINCSNET (2026-12-09)
+
+| Step | Transaction | Block | What it shows |
+|---|---|---|---|
+| Migration | `1203e6e5957fa9d71e4c93f8c0d9f3f8613e29096d93232908728c396c7f60c3` | 763 | 6 probe outputs, 6 stateful signatures (613 to 694 bytes with the hash type), 1,986,910 sat to receive 0 |
+| Receive | `ba3c9a34f1896842a1330776738c4516a0333b1106cfbf5bfacb746100cc283f` | 763 | faucet, 1,000,000 sat to the fresh address receive 1 |
+| Spend with change | `f2d63e77efe9ef7b8f459baebf55a50f2cdc84942982141746dd6e0fcbe05afb` | 763 | receive 0 spent whole, 300,000 sat to receive 2, change to the new address change 0 |
+| Second spend | `8b8c7013b8c21da104df210b1a2d2499698ef5408c8ea5e96bf571dfa10a2555` | 763 | change 0 spent, change to change 1: no address reused for change |
+| Restore | - | - | a new directory from the seed file: 85 s for 2 x 23 indexes, 5 addresses with history, all 4 unspent outputs found (2,983,850 sat) on both chains, horizon receive 23 / change 22 |
+| Rotation | `c7f0bcd49c6b1eedcccd04ecfc1b501b066b88fdedfb1ae5de70dfb8ee7dd09f` | 764 | the restored wallet's 4 outputs swept with 4 stateless signatures (5,777 bytes each; 23,819 bytes, 24,470 weight units) to the stateful address change 22 |
+| Two outputs on one address | `3d37e4f824cb5d76caaaffa83a404ff27c30509e51dd6ff2eeec644b681984a6`, `aad515e9fb71863e285ba8028ad829e21d4f7fe3af1fa7c3596dd4d7cc6d4006` | 765 | 300,000 and 200,000 sat to receive 23 |
+| ECC-leaf spend | `34fc0a3bb9cac0fd3da1a82c549b93fc635317c49bd94a2672a18f37b3996320` | 765 | one output of receive 23 through the ECC leaf (197-byte signature); the address flagged, the 200,000 sat sibling reported exposed |
+| Sweep of the sibling | `5a81429af0796eb5bcb2e1e41214819964d8fe0f20c6e53ffc3294e1917b5c3e` | 765 | the exposed output through the SHRINCS leaf to the new address change 25; nothing exposed afterwards |
+
+Also checked live: a second process on the wallet directory is refused while the first holds it.
+
+Two things did not go as planned, both from my own commands. `wallet-migrate-probe` and `wallet-sweep` were first
+run with a `--dry-run` they did not implement yet, so the migration and the rotation were sent for real one step
+early. Both were the intended transactions, on test coins. The rotation ran from the restored directory, so by the
+rule of §12.3 the original directory was retired (`~/.nltg/shrincsnet-wallet-retired-20261209`, marker written,
+never opened again) and the restored one became `~/.nltg/shrincsnet-wallet/`. Both commands now have a dry run,
+and a `wallet-*` command without one refuses the flag.
+
+### 12.8 Limits
+
+- The chain source is an Esplora index and is trusted for history at restore time (NL-1447).
+- No fee bump of a pending spend, no abandoning of one that can never confirm, no descriptor export, an unencrypted
+  seed, a history scan of at most 20 pages per address (NL-1448).
+- P-521 signing is the BigInteger code of §7: slow and not constant-time (NL-1436).

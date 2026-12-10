@@ -44,6 +44,68 @@ internal sealed class ShrincsNetClient : IDisposable
         return coins;
     }
 
+    /// <summary>The unspent outputs the address index lists, mempool included, with their confirmation state.</summary>
+    public async Task<List<(P2mrCoin Coin, bool Confirmed)>> ListUnspentAsync(string address, CancellationToken ct)
+    {
+        using var document = JsonDocument.Parse(await _http.GetStringAsync($"{_esplora}/address/{address}/utxo", ct));
+        var coins = new List<(P2mrCoin, bool)>();
+        foreach (var utxo in document.RootElement.EnumerateArray())
+            coins.Add((new P2mrCoin(CheckTxId(utxo.GetProperty("txid").GetString()), utxo.GetProperty("vout").GetUInt32(),
+                                    utxo.GetProperty("value").GetInt64()),
+                       utxo.GetProperty("status").GetProperty("confirmed").GetBoolean()));
+
+        return coins;
+    }
+
+    /// <summary>
+    /// Whether any transaction touched the address, and the witnesses (each a list of hex elements) of the inputs
+    /// that spent <paramref name="scriptPubKeyHex"/>, over at most <paramref name="maxPages"/> pages of its history.
+    /// </summary>
+    public async Task<(bool HasHistory, List<List<string>> SpendWitnesses)> GetAddressHistoryAsync(
+        string address, string scriptPubKeyHex, CancellationToken ct, int maxPages = 20)
+    {
+        using var summary = JsonDocument.Parse(await _http.GetStringAsync($"{_esplora}/address/{address}", ct));
+        var count = summary.RootElement.GetProperty("chain_stats").GetProperty("tx_count").GetInt64()
+                  + summary.RootElement.GetProperty("mempool_stats").GetProperty("tx_count").GetInt64();
+        var witnesses = new List<List<string>>();
+        if (count == 0)
+            return (false, witnesses);
+
+        var url = $"{_esplora}/address/{address}/txs";
+        for (var page = 0; page < maxPages; page++)
+        {
+            using var document = JsonDocument.Parse(await _http.GetStringAsync(url, ct));
+            string? lastConfirmed = null;
+            var confirmed = 0;
+            foreach (var transaction in document.RootElement.EnumerateArray())
+            {
+                if (transaction.GetProperty("status").GetProperty("confirmed").GetBoolean())
+                {
+                    confirmed++;
+                    lastConfirmed = CheckTxId(transaction.GetProperty("txid").GetString());
+                }
+
+                foreach (var input in transaction.GetProperty("vin").EnumerateArray())
+                {
+                    if (!input.TryGetProperty("prevout", out var prevout) || prevout.ValueKind != JsonValueKind.Object
+                     || prevout.GetProperty("scriptpubkey").GetString() != scriptPubKeyHex
+                     || !input.TryGetProperty("witness", out var witness))
+                        continue;
+
+                    witnesses.Add(witness.EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToList());
+                }
+            }
+
+            // Esplora pages confirmed history 25 at a time.
+            if (confirmed < 25 || lastConfirmed is null)
+                break;
+
+            url = $"{_esplora}/address/{address}/txs/chain/{lastConfirmed}";
+        }
+
+        return (true, witnesses);
+    }
+
     /// <summary>Whether an output is spent, by a confirmed or an unconfirmed transaction.</summary>
     public async Task<bool> IsSpentAsync(P2mrCoin coin, CancellationToken ct)
     {

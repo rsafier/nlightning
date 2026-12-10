@@ -200,12 +200,12 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 
 | Status | critical | high | medium | low | Total |
 |---|---|---|---|---|---|
-| open | 0 | 0 | 2 | 123 | 125 |
+| open | 0 | 0 | 2 | 125 | 127 |
 | in-progress | 0 | 1 | 9 | 0 | 10 |
-| fixed | 15 | 79 | 287 | 555 | 936 |
+| fixed | 15 | 79 | 287 | 556 | 937 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **80** | **308** | **701** | **1104** |
+| **Total** | **15** | **80** | **308** | **704** | **1107** |
 
 ### Epics
 
@@ -11669,3 +11669,28 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Evidence:** An adversarial review of `674c14b2` found no forgery or consensus-strictness bug, but (F1, reproduced) `FileShrincsCounterStore` restarted a key at counter 0 when its state file was deleted, truncated or held the key in upper case, and the last duplicate line won; (F2) its rename was not durable; (F3) the caller chose the store per call; (F4) `P2mrTreeNode.Leaf` accepted any leaf version and script; (F5) counters were claimed before validation, per input without a capacity check, and by `--dry-run`. No real key was exposed: only the spike's own tools signed, on test networks. The two-process test written for the fix also found a race in the new lock (a lock released between the failed create and the existence check escaped as an error).
 - **Fix:** Review fixes, one commit. F1/F2/P1: an append-only journal (header, `key` and `claim` lines, each flushed; nothing renamed), created once with the keys, keys registered once; a missing, empty, foreign or damaged journal or an unregistered key is `ShrincsStateException`; maximum over duplicates, case-insensitive keys; an exclusive-create lock file. F3: one store bound to `ShrincsService` at construction, no store parameter on `IShrincsService`/`IP2mrSigner`, `InMemoryShrincsCounterStore` internal, the node's container gets a store that refuses. F5: arguments, funds and `peek + inputs <= capacity` checked before any claim; `EstimatePqcAsync` and `--dry-run` claim nothing; a claim records the message digest and the same message gets the same counter and signature (hybrid keys derive their elliptic-curve aux from key and message); explicit `SignPqcStateless`/`BuildPqcStateless`/`--stateless`. F4: `PqcLeaf`/`EccLeaf`, `Leaf` and every `P2mrScriptTree` check `P2mrLeafPolicy` (leaf version, `OP_SUCCESSx`, key types); unchecked factories are named `Unsafe...`. F6: NL-1436 marked a hard blocker; the py-pqln peer refuses a peer-initiated ECC-leaf close by default. F7: the probe's key file v2 has distinct P-521 and secp256k1 keys per leaf, its mode is checked on load, signing keys are classes with methods. F8: tests for all of it (missing/empty/foreign/damaged journal, two instances, two processes, filtered vector theories, unsafe leaves). F9: the displaced doc comment. P2: MINIMALDATA in the verifier's policy mode. P3: `Node:CustomSignet:Name=shrincsnet` is refused unless the experimental registration ran; the global registry and the shared signet `chain_hash` are documented. P4: stateless signing is randomized by default, the deterministic form is a separate method.
 - **Validation:** 423 P2MR/SHRINCS/P-521 tests and 35 py-pqln tests in the normal run; the eleven py-pqln interop scenarios green on the reworked peer; on SHRINCSNET a hybrid spend (`2b83a197...`) and an explicit stateless spend (`024c5209...`) accepted.
+
+### NL-1446 Hierarchical P2MR wallet: one seed, a new address per receive and change, counters that survive a restore safely
+- **Status:** fixed (this commit)
+- **Severity:** low
+- **Kind:** feature
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/P2mr/Wallet/` (`P2mrKeyDerivation`, `P2mrWallet`, `P2mrWalletSpendBuilder`, `P2mrWalletState`, `IP2mrChainSource`), `tools/NLightning.P2mrProbe/WalletCommands.cs`, `docs/agents/P2MR_PQC_PLAN.md` §12
+- **Evidence:** The probe wallet of NL-1434 had one address, reused for every receive and change, and three random key sets in a file; its version 1 key file shared one P-521 and one secp256k1 key between the hybrid and the ECC leaf.
+- **Fix:** Experimental library code and tool commands, used by nothing in the node. Keys: a BIP 32 seed, the all-hardened path `m/360'/coin'/account'/chain'/index'/role'` with six roles, the reference wallet's two primitives for the SHRINCS seed and the P-521 secret (the path layout is ours). A new index for every receive and change, saved before the address is returned. A key signs statefully only when this directory derived it first and recorded it; a restore makes every index below its horizon stateless-only and starts fresh keys past it; a missing journal refuses. Whole addresses are spent together; an ECC-leaf spend flags its address before signing and the remaining outputs are swept. One process per directory; a retired directory never opens. The wallet lives in `~/.nltg/shrincsnet-wallet/`; backup is the seed only. The probe's address was swept into it and the probe directory retired. Proven live on SHRINCSNET (plan §12.7) and by `P2mr/Wallet/` tests (derivation vectors and formulas, restore, exposure, capacity, lost journal, rebroadcast, lock).
+
+### NL-1447 A P2MR wallet restore trusts its chain source for address history, and two live copies of one seed reuse one-time keys
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/P2mr/Wallet/P2mrWallet.cs` (`RestoreAsync`), `IP2mrChainSource`
+- **Evidence:** The restore decides which indexes may sign statefully from what an Esplora index says about each address. An index that hides or lacks history puts the horizon too low, and the restored wallet then signs from counter 0 with keys that signed before. The same happens when the old directory keeps signing after a restore: only the `RETIRED` marker, written by the operator, prevents it. Neither is detectable from the seed alone.
+- **Fix sketch:** restore against our own node (a script scan such as `scantxoutset`, or the node's chain monitor) instead of a public index; make statefulness depend on something a restore cannot reproduce, for example a random per-directory account step under which the stateful keys live, so a restored wallet can never derive the keys the old one signs with; let a minimum horizon be given by hand.
+
+### NL-1448 P2MR wallet gaps: plain seed file, no fee bump, no shared derivation vectors
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/P2mr/Wallet/`, `tools/NLightning.P2mrProbe/`
+- **Evidence:** The seed is a hex file protected only by its mode. A pending spend is sent again for ever: there is no fee bump and no way to abandon one that can never confirm. The two derivation primitives match the reference wallet by reading its code; it publishes no vectors, so ours are self-generated. The tool reads at most 20 pages of an address's history for the exposure flags. The wallet state is one JSON file rewritten whole on every change.
+- **Fix sketch:** encrypt the seed as the node's key file is; RBF with the kept change address; ask the reference wallet's authors for vectors, or generate them with its crates in a pinned container; move the wallet onto the node's wallet tables and chain monitor together with the database counter store of NL-1438.
+

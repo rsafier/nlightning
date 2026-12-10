@@ -62,3 +62,35 @@ its id hashes to that id and pays this wallet's script the recorded amount. Ever
 library's own P2MR verifier before it is broadcast.
 
 `bench` times key generation, signing and verification on this machine (no network, throwaway keys).
+
+## The hierarchical wallet (`wallet-*`)
+
+The commands above drive one address with random keys. The `wallet-*` commands are the wallet to use instead
+(plan section 12): one seed, a new address for every receive and every change output.
+
+```
+p2mr-probe wallet-init --allow-experimental      # ~/.nltg/shrincsnet-wallet: seed, counter journal, state
+p2mr-probe wallet-faucet                          # test coins to a new receive address
+p2mr-probe wallet-receive [--no-ecc-leaf]         # a new address, printed once
+p2mr-probe wallet-status                          # addresses with coins, exposed outputs
+p2mr-probe wallet-send --to <address> --sats <n>  # whole addresses spent, change to a new change address
+p2mr-probe wallet-sweep --kind exposed|stateless|all [--dry-run]
+p2mr-probe wallet-restore --allow-experimental --seed-file <file> --wallet-dir <new empty directory>
+p2mr-probe wallet-retire --wallet-dir <old directory>
+```
+
+- The wallet directory (`--wallet-dir`) lives outside any repository. **Back up the `seed` file only.** Never copy
+  or restore `shrincs-counters.state` or `wallet.json`.
+- A restore signs every address it finds, and every index below its scan's end, statelessly only (5,777-byte
+  signatures); `wallet-sweep --kind stateless` moves those funds to fresh keys. **After a restore, retire the old
+  directory** (`wallet-retire`): two directories of one seed would use the same one-time keys.
+- Restore only against an Esplora index you trust: an index that hides an address's history makes the restored
+  wallet treat used keys as new.
+- `--leaf ecc` reveals the ECC leaf's keys, which can spend every other output of that address. The wallet marks
+  the address, reports the outputs and `wallet-sweep --kind exposed` moves them. `--leaf hybrid` reveals keys that
+  cannot spend alone.
+- `--coins <txid:vout,...>` spends exactly those outputs instead of whole addresses.
+- One process at a time: a second one is refused while the first holds the directory.
+- `wallet-migrate-probe` moved the single-address wallet's coins here; a `RETIRED` file in a directory means its
+  keys must not receive again.
+

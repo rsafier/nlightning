@@ -17,7 +17,7 @@ using Infrastructure.Bitcoin.P2mr;
 /// it generates a key set, derives its tb1z address, claims coins from the faucet, and builds, signs and broadcasts
 /// P2MR spends through the explorer's REST API. A harness for the experimental library code, not product code.
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
     private const string DefaultDirectory = ".p2mr-probe";
 
@@ -42,6 +42,8 @@ internal static class Program
             var directory = Path.GetFullPath(options.Get("--dir") ?? DefaultDirectory);
             if (args[0] == "bench")
                 return await BenchAsync(cancellation.Token);
+            if (args[0].StartsWith("wallet-", StringComparison.Ordinal))
+                return await WalletAsync(args[0], directory, options, cancellation.Token);
 
             // One counter journal for the whole process, bound to the SHRINCS service: no command can sign with
             // another store. The journal is made by init and never recreated: a missing one refuses stateful signing.
@@ -49,6 +51,9 @@ internal static class Program
                                       .AddSingleton<IShrincsCounterStore>(
                                            new FileShrincsCounterStore(Path.Combine(directory, ProbeWallet.CounterFileName)))
                                       .AddP2mrServices().BuildServiceProvider();
+            if (args[0] is "address" or "faucet" && File.Exists(Path.Combine(directory, RetiredFileName)))
+                return Fail($"{directory} is retired: its key set must not receive again. Use the wallet-* commands.");
+
             using var client = new ShrincsNetClient(options.Get("--esplora"), options.Get("--faucet"));
             return args[0] switch
             {
@@ -405,6 +410,24 @@ internal static class Program
               txstatus --txid <id>                      where a transaction is
               bench                                     time SHRINCS and P-521 on this machine (no network)
 
+            The hierarchical wallet (one seed, a new address per receive and per change; --wallet-dir, default
+            ~/.nltg/shrincsnet-wallet, outside any repository; back up its 'seed' file only):
+              wallet-init --allow-experimental          make the wallet: seed, counter journal, state
+              wallet-receive [--no-ecc-leaf]            a new receive address, never printed twice
+              wallet-faucet [--sats <n>]                claim test coins to a new receive address
+              wallet-status [--offline]                 addresses with coins, balance, exposed outputs
+              wallet-sync                               refresh outputs, send pending spends again
+              wallet-send --to <address> (--sats <n> | --all) [--leaf shrincs|hybrid|ecc] [--stateless]
+                   [--coins <txid:vout,...>] [--fee-rate <sat/vB>] [--spend-unconfirmed] [--dry-run]
+              wallet-sweep [--kind exposed|stateless|all] [--dry-run]
+                                                        move outputs to a new address through the SHRINCS leaf
+              wallet-restore --allow-experimental --seed-file <file> [--gap-limit <n>]
+                                                        rebuild from the seed into an empty --wallet-dir
+              wallet-retire [--reason <text>]           mark --wallet-dir retired for good (after its seed was
+                                                        restored elsewhere); it never opens again
+              wallet-migrate-probe [--dry-run]          move the --dir probe wallet's coins here; run again after a
+                                                        block to mark the probe directory retired
+
             Options for every command:
               --dir <directory>     the key and state directory (default ./.p2mr-probe); never copy or restore it
               --esplora <url>       the Esplora API (default https://mempool.shrincsnet.com/api)
@@ -415,7 +438,8 @@ internal static class Program
     private sealed class Options
     {
         private static readonly HashSet<string> s_flags =
-            ["--allow-experimental", "--spend-unconfirmed", "--allow-stateless", "--stateless", "--dry-run"];
+            ["--allow-experimental", "--spend-unconfirmed", "--allow-stateless", "--stateless", "--dry-run", "--all",
+             "--no-ecc-leaf", "--offline"];
 
         private readonly Dictionary<string, string?> _values = new(StringComparer.Ordinal);
 
