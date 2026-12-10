@@ -200,16 +200,16 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 
 | Status | critical | high | medium | low | Total |
 |---|---|---|---|---|---|
-| open | 0 | 0 | 2 | 123 | 125 |
+| open | 0 | 0 | 2 | 124 | 126 |
 | in-progress | 0 | 1 | 9 | 0 | 10 |
-| fixed | 15 | 79 | 287 | 555 | 936 |
+| fixed | 15 | 79 | 287 | 557 | 938 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **80** | **308** | **701** | **1104** |
+| **Total** | **15** | **80** | **308** | **704** | **1107** |
 
 ### Epics
 
-- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436..NL-1439; py-pqln interop NL-1440..NL-1442 fixed: an isolated experimental peer `tools/NLightning.Pqln` passes eleven regtest scenarios against the independent SHRINCS channel prototype py-pqln, follow-ups NL-1443, NL-1444; review fixes NL-1445: the one-time counter state fails closed)
+- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436 and NL-1439 open, NL-1437 (cached signer) and NL-1438 (database counter store under the write fence) fixed with follow-ups NL-1456..NL-1458; py-pqln interop NL-1440..NL-1442 fixed: an isolated experimental peer `tools/NLightning.Pqln` passes eleven regtest scenarios against the independent SHRINCS channel prototype py-pqln, follow-ups NL-1443, NL-1444; review fixes NL-1445: the one-time counter state fails closed)
 
 - NL-1304: Remote signing production readiness (in-progress, medium; native daemon, injected provisioning, durable signer receipts and live LND proof implemented; pinned VLS core spike; application recovery, compaction, VLS adapter and Nitro follow-ups NL-1305..NL-1308)
 
@@ -11598,20 +11598,24 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Fix sketch:** a fixed-limb field implementation (Mersenne prime, 9 x 58-bit limbs) with complete formulas, or BouncyCastle in every build; decide before any use with value (plan open question 9).
 
 ### NL-1437 The SHRINCS signer recomputes its trees for every signature and caps the stateful tree at 2^16
-- **Status:** open
+- **Status:** fixed (553b7586)
 - **Severity:** low
 - **Kind:** tech-debt
-- **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/Shrincs/Shrincs.cs` (`FxmssSign`, `XmssRootAndPath`)
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/Shrincs/` (`ShrincsTreeCache`, `ShrincsTreeCacheOptions`, `Shrincs.Cached.cs`, `ShrincsService`)
 - **Evidence:** A stateful signature of a balanced tree of depth 16 takes 20 s and key generation 22 s; a stateless signature 1.0 s (`p2mr-probe bench`). Fine for a wallet with a small unbalanced tree, not for a channel that signs per update.
-- **Fix sketch:** cache the leaf layer (16 bytes per one-time key) or the upper levels at key generation, keep the top XMSS tree of the stateless path, and hash in parallel; measure before choosing stateful or stateless commitment signatures (plan §8.3).
+- **Fix:** `ShrincsTreeCache` keeps the public nodes of each key: for a balanced tree every node down to the roots of its bottom subtrees of height 8 and the nodes of the last two subtrees it signed in, for an unbalanced tree its leaves and spine, and the top XMSS tree of the stateless hypertree; trees are built on several threads. A stateful signature is its WOTS+C signature and a read of the path: 0.15-0.2 ms at depth 8, 12, 16 and 20 (51 ms, 771 ms and 12.6 s before at 8, 12 and 16); key generation 13 ms, 74 ms, 1.2 s and 14.8 s (165 ms, 886 ms, 12.8 s before); stateless 120-155 ms (630 ms); 24-160 KiB per key. Only public nodes are kept and the seed copy of a builder is wiped; the cache never decides a counter (the store's claim comes first), is checked against the roots in the secret key, may be dropped at any time (budget 64 MiB, least recently used key first), and `ShrincsService` verifies every signature made with it, falling back to the uncached code. On by default in `ShrincsService`, so the probe and the py-pqln peer use it. The cap is 2^20 now: memory is no limit (32 bytes per 256 leaves), build time is (15 s on 28 threads at 2^20, doubling per level; plan §4 "The cached signer").
+- **Validation:** `ShrincsTreeCacheTests` (25 cases: both specification CSV fingerprints through the cache, cached = uncached for 14 structures at boundary and random counters with a warm, a cold and no cache, stateless, a dropped cache, the budget, a damaged key, concurrent signers, the service both ways; the Explicit `Benchmark`); the 152 P2MR vectors, `PqlnVectorTests` and the py-pqln interop run on the cached signer.
+- **Follow-up:** NL-1456 (the cache is memory only).
 
 ### NL-1438 No database-backed SHRINCS counter store under the node write fence
-- **Status:** open
+- **Status:** fixed (65dbdc8c)
 - **Severity:** low
 - **Kind:** gap
-- **Location:** `src/NLightning.Domain/Crypto/Interfaces/IShrincsCounterStore.cs`
+- **Location:** `src/NLightning.Infrastructure.Repositories/Database/Crypto/` (`ShrincsCounterDbRepository`, `ShrincsCounterDbStore`), Domain `Crypto/Interfaces/IShrincsCounterDbRepository`, `IShrincsRestoreGuard`, `Node/Options/ShrincsOptions`, Application `Channels/Backup/ShrincsRestoreReasons`
 - **Evidence:** Only the in-memory and the file store exist. The node needs the claim committed in its database, checked by `INodeWriteFence` before the commit, never restored from a backup, and a `StatelessOnly` mark set by every restore path (plan §7). Nothing in the node signs with SHRINCS yet, so nothing is at risk today.
-- **Fix sketch:** table `ShrincsKeyCounters`, a repository behind the port forwarded by every `IUnitOfWork` wrapper (interface default throws), a conditional update through `FencedWrite`, migrations for the three providers; for channel keys the `(counter, sighash)` form of plan §8.3.
+- **Fix:** tables `ShrincsCounters` (`PublicKey`, `NextCounter`, `StatelessOnly`, reason) and `ShrincsCounterClaims` (`PublicKey`, `Counter`, `MessageDigest`; migration `AddShrincsCounters`, three providers, compiled models regenerated). A claim is one transaction through `FencedWrite`: the key's row lock, the row checked against its claims (missing, damaged or stateless-only refuses), the counter of the same digest returned, else `NextCounter = c + 1 WHERE NextCounter = c` and the claim row, the fence, the commit, all before the signature exists. A key is registered once. Every restore path marks all keys stateless-only: `restorechanbackup` and LND `RestoreChannelBackups` (fail closed, before anything is written), a peer storage backup or `channel.backup` ahead of the database, and data loss proven by `channel_reestablish`; a mark that cannot be written latches the store closed. `IUnitOfWork.ShrincsCounterDbRepository` defaults to throwing and is forwarded by `UnitOfWork`, `CrashingUnitOfWork` and `HookedUnitOfWork`. The node's container holds `ShrincsCounterDbStore` instead of `UnconfiguredShrincsCounterStore`; it hands out counters only with `Shrincs:CounterStore=Database` and `Features:AllowExperimentalFeatures=true`, so by default every stateful signature is still refused. `IShrincsCounterStore` is unchanged. Plan §7 "The database counter store", SECURITY_REVIEW SR-42.
+- **Validation:** `ShrincsCounterStoreProof` on a SQLite file (12 tests) and on Postgres in the cluster `postgres` suite (11): two processes racing claims, a crash between claim and sign, a fenced process, the idempotent re-sign, exhausted, registered twice, unregistered, damaged, stateless-only, the closed gate, the latch, the service end to end; restore hook tests in Application.Tests; the gate in `NodeServiceExtensionsTests`; `HasPendingModelChanges` false and the compiled models current for the three providers.
+- **Follow-up:** NL-1457 (rollbacks no detector sees, a fresh database), NL-1458 (the claims table only grows).
 
 ### NL-1439 No daemon preset for SHRINCSNET, and NBitcoin refuses witness version 2 addresses
 - **Status:** open
@@ -11669,3 +11673,27 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Evidence:** An adversarial review of `674c14b2` found no forgery or consensus-strictness bug, but (F1, reproduced) `FileShrincsCounterStore` restarted a key at counter 0 when its state file was deleted, truncated or held the key in upper case, and the last duplicate line won; (F2) its rename was not durable; (F3) the caller chose the store per call; (F4) `P2mrTreeNode.Leaf` accepted any leaf version and script; (F5) counters were claimed before validation, per input without a capacity check, and by `--dry-run`. No real key was exposed: only the spike's own tools signed, on test networks. The two-process test written for the fix also found a race in the new lock (a lock released between the failed create and the existence check escaped as an error).
 - **Fix:** Review fixes, one commit. F1/F2/P1: an append-only journal (header, `key` and `claim` lines, each flushed; nothing renamed), created once with the keys, keys registered once; a missing, empty, foreign or damaged journal or an unregistered key is `ShrincsStateException`; maximum over duplicates, case-insensitive keys; an exclusive-create lock file. F3: one store bound to `ShrincsService` at construction, no store parameter on `IShrincsService`/`IP2mrSigner`, `InMemoryShrincsCounterStore` internal, the node's container gets a store that refuses. F5: arguments, funds and `peek + inputs <= capacity` checked before any claim; `EstimatePqcAsync` and `--dry-run` claim nothing; a claim records the message digest and the same message gets the same counter and signature (hybrid keys derive their elliptic-curve aux from key and message); explicit `SignPqcStateless`/`BuildPqcStateless`/`--stateless`. F4: `PqcLeaf`/`EccLeaf`, `Leaf` and every `P2mrScriptTree` check `P2mrLeafPolicy` (leaf version, `OP_SUCCESSx`, key types); unchecked factories are named `Unsafe...`. F6: NL-1436 marked a hard blocker; the py-pqln peer refuses a peer-initiated ECC-leaf close by default. F7: the probe's key file v2 has distinct P-521 and secp256k1 keys per leaf, its mode is checked on load, signing keys are classes with methods. F8: tests for all of it (missing/empty/foreign/damaged journal, two instances, two processes, filtered vector theories, unsafe leaves). F9: the displaced doc comment. P2: MINIMALDATA in the verifier's policy mode. P3: `Node:CustomSignet:Name=shrincsnet` is refused unless the experimental registration ran; the global registry and the shared signet `chain_hash` are documented. P4: stateless signing is randomized by default, the deterministic form is a separate method.
 - **Validation:** 423 P2MR/SHRINCS/P-521 tests and 35 py-pqln tests in the normal run; the eleven py-pqln interop scenarios green on the reworked peer; on SHRINCSNET a hybrid spend (`2b83a197...`) and an explicit stateless spend (`024c5209...`) accepted.
+
+### NL-1456 The SHRINCS tree cache is memory only: a large tree is rebuilt from the seed after every restart
+- **Status:** open
+- **Severity:** low
+- **Kind:** tech-debt
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/Shrincs/ShrincsTreeCache.cs`
+- **Evidence:** The root of a stateful tree needs every leaf, so the first signature after a restart or an eviction costs a key generation: 9 ms at balanced 8, 1.3 s at 16, 15 s at 20 on 28 threads (plan §4 "The cached signer"), about 6 minutes at 20 on one core. Fine for channel keys of 256 leaves, the reason the default cap stays at 2^20.
+- **Fix sketch:** persist the top nodes (public, 32 bytes per 256 leaves) next to the key, in a file or a table, and check them on load by hashing them up to the root in the secret key; then lift the cap.
+
+### NL-1457 SHRINCS counters after a restore: rollbacks no detector sees, and restores into a fresh database
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `src/NLightning.Infrastructure.Repositories/Database/Crypto/ShrincsCounterDbStore.cs`, `src/NLightning.Application/Channels/Backup/ShrincsRestoreReasons.cs`
+- **Evidence:** The stateless-only marks of NL-1438 are set when something shows the database is behind (a channel backup restore, `channel.backup` or a peer's copy naming channels it lacks, `channel_reestablish` data loss). A database put back from a snapshot on a node where none of these fires (no channel, or no peer connected yet) keeps handing out counters it already used. And a restore into a fresh database has no row to mark: the code that re-derives the keys of restored channels (P3, not built) must call `IShrincsRestoreGuard.ImportStatelessOnlyAsync`, which nothing enforces. Nothing in the node signs with SHRINCS today.
+- **Fix sketch:** an operator command that marks every key (`nltg shrincs mark-restored`) for a deliberate database restore; a database generation id checked against a file beside the key file at start; the counter held by the peer (peer storage) and compared before signing (plan §11 question 7); a P3 registration API that takes "new" or "restored" explicitly.
+
+### NL-1458 The SHRINCS claims table grows by one row per signature and is never pruned
+- **Status:** open
+- **Severity:** low
+- **Kind:** tech-debt
+- **Location:** `src/NLightning.Infrastructure.Repositories/Database/Crypto/ShrincsCounterDbRepository.cs` (`ClaimAsync`)
+- **Evidence:** `ShrincsCounterClaims` keeps (`PublicKey`, `Counter`, `MessageDigest`) for every counter handed out, so that the same message gets its counter again and a damaged counter row is seen: 256 rows for a channel key, 2^20 for the largest tree. A claim costs four statements in one transaction (lock, row, highest claim, digest lookup; then the update and the insert).
+- **Fix sketch:** for channel keys keep only the claims of unrevoked commitments (plan §8.3 ties the counter to the commitment number) and a digest of the pruned ones; measure the claim on Postgres under channel load before P3.
