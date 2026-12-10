@@ -158,7 +158,14 @@ public class ChannelReestablishMessageHandlerTests
         // Arrange (B2-RE-23): we are at commitment 0, the peer expects revocation 5 and knows our secret 4
         var secret = NormalOperationTestContext.SecretOf(0x99);
         _revocationVerifier.Setup(v => v.IsValidSecret(secret, NormalOperationTestContext.Point(0x44))).Returns(true);
-        var handler = CreateHandler();
+        var shrincs = new Mock<Domain.Crypto.Interfaces.IShrincsRestoreGuard>();
+        var savedBeforeTheMark = true;
+        shrincs.Setup(s => s.MarkAllStatelessOnlyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+               .Callback(() => savedBeforeTheMark = _context.Calls.Contains("save"))
+               .ThrowsAsync(new IOException("database"));
+        var provider = new Mock<IServiceProvider>();
+        provider.Setup(p => p.GetService(typeof(Domain.Crypto.Interfaces.IShrincsRestoreGuard))).Returns(shrincs.Object);
+        var handler = CreateHandler(provider.Object);
         _tracker.MarkSent(s_channelId, s_peer);
 
         // Act
@@ -175,6 +182,12 @@ public class ChannelReestablishMessageHandlerTests
                                             Times.Once);
         Assert.Contains("save", _context.Calls);
         _context.LightningSigner.Verify(s => s.MarkDataLoss(s_channelId), Times.Once);
+
+        // NL-1438: proven data loss means the database is older than our signatures. The mark is asked for before the
+        // flag is saved (this reestablish is the only time the proof is seen), and its failure stops nothing here
+        Assert.False(savedBeforeTheMark);
+        shrincs.Verify(s => s.MarkAllStatelessOnlyAsync(Application.Channels.Backup.ShrincsRestoreReasons.DataLoss,
+                                                        It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -292,7 +305,7 @@ public class ChannelReestablishMessageHandlerTests
         Assert.Equal(s_channelId, exception.ChannelId);
     }
 
-    private ChannelReestablishMessageHandler CreateHandler()
+    private ChannelReestablishMessageHandler CreateHandler(IServiceProvider? serviceProvider = null)
     {
         var transitions = _context.CreateTransitions();
         var service = new ReestablishService(_context.LightningSigner.Object, NullLogger<ReestablishService>.Instance,
@@ -301,7 +314,8 @@ public class ChannelReestablishMessageHandlerTests
                                                     _context.LightningSigner.Object,
                                                     NullLogger<ChannelReestablishMessageHandler>.Instance,
                                                     _context.MessageFactory, _context.MessageSerializer.Object,
-                                                    service, _tracker, transitions, _context.UnitOfWork.Object);
+                                                    service, _tracker, transitions, _context.UnitOfWork.Object,
+                                                    serviceProvider: serviceProvider);
     }
 
     private static ChannelReestablishMessage Reestablish(ulong nextCommitment, ulong nextRevocation,

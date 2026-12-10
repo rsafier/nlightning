@@ -25,10 +25,13 @@ public sealed class BackupFileKeyIndexGuard
     private readonly IChannelKeyIndexReserver _reserver;
     private readonly IChannelKeyIndexGate? _gate;
     private readonly ILogger _logger;
+    private readonly Domain.Crypto.Interfaces.IShrincsRestoreGuard? _shrincsRestoreGuard;
 
     public BackupFileKeyIndexGuard(IChannelBackupService backupService, IChannelKeyIndexReserver reserver,
-                                   IChannelKeyIndexGate? gate, ILogger logger)
+                                   IChannelKeyIndexGate? gate, ILogger logger,
+                                   Domain.Crypto.Interfaces.IShrincsRestoreGuard? shrincsRestoreGuard = null)
     {
+        _shrincsRestoreGuard = shrincsRestoreGuard;
         _backupService = backupService;
         _reserver = reserver;
         _gate = gate;
@@ -67,6 +70,10 @@ public sealed class BackupFileKeyIndexGuard
         var missing = snapshot.Channels.Where(c => !stored.Contains(c.ChannelId)).ToList();
         if (missing.Count == 0)
             return null;
+
+        // The database is older than the backup file: its SHRINCS counters are not trusted either (NL-1438)
+        await ShrincsRestoreReasons.MarkAllAsync(() => _shrincsRestoreGuard, ShrincsRestoreReasons.BackupFileAhead, _logger,
+                                                 cancellationToken);
 
         var highest = missing.Max(c => c.KeyIndex);
         try

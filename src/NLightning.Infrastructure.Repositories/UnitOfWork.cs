@@ -75,6 +75,7 @@ public class UnitOfWork : IUnitOfWork
     private ChannelSigningInfoDbRepository? _channelSigningInfoDbRepository;
     private ChannelSignerGuardDbRepository? _channelSignerGuardDbRepository;
     private ChannelKeyIndexDbRepository? _channelKeyIndexDbRepository;
+    private Database.Crypto.ShrincsCounterDbRepository? _shrincsCounterDbRepository;
     private InteractiveTxSessionDbRepository? _interactiveTxSessionDbRepository;
     private ChannelFundingDbRepository? _channelFundingDbRepository;
     private ChannelPolicyDbRepository? _channelPolicyDbRepository;
@@ -180,6 +181,9 @@ public class UnitOfWork : IUnitOfWork
 
     public IChannelKeyIndexDbRepository ChannelKeyIndexDbRepository =>
         _channelKeyIndexDbRepository ??= new ChannelKeyIndexDbRepository(_context, _writeFence);
+
+    public Domain.Crypto.Interfaces.IShrincsCounterDbRepository ShrincsCounterDbRepository =>
+        _shrincsCounterDbRepository ??= new Database.Crypto.ShrincsCounterDbRepository(_context, _writeFence);
 
     public IGraphDbRepository GraphDbRepository => _graphDbRepository ??= new GraphDbRepository(_context);
 

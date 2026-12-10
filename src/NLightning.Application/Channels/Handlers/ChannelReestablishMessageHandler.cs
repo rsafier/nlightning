@@ -504,6 +504,14 @@ public class ChannelReestablishMessageHandler : IChannelMessageHandler<ChannelRe
             "DATA LOSS on channel {ChannelId}: {Reason}. Our commitment must never be broadcast; asking the peer to close",
             channel.ChannelId, plan.Reason);
 
+        // A database older than the peer's state: the one-time counters of its SHRINCS keys are not trusted (NL-1438).
+        // Before the flag is saved: this reestablish is the only time the proof is seen (a Failed channel is
+        // answered with its error from then on), so the store's latch closes now whatever happens to the write, and
+        // a mark that fails here is written by the store's check of the saved flag after a restart
+        await Backup.ShrincsRestoreReasons.MarkAllAsync(
+            () => _serviceProvider?.GetService(typeof(Domain.Crypto.Interfaces.IShrincsRestoreGuard))
+                      as Domain.Crypto.Interfaces.IShrincsRestoreGuard, Backup.ShrincsRestoreReasons.DataLoss, _logger);
+
         channel.MarkDataLossDetected();
         _channelMemoryRepository.UpdateChannel(channel);
         await _unitOfWork.ChannelDbRepository.UpdateAsync(channel);

@@ -139,9 +139,9 @@ nothing resolves them in the node.
   is not constant-time and cannot be wiped: **a hard blocker for any signing on a peer's schedule** (§7, NL-1436).
   SHRINCS wipes buffers on a best-effort basis.
 - Speed (Apple silicon, `p2mr-probe bench`): P-521 verify 40 ms and sign 140 ms (the node: 0.9 ms); SHRINCS
-  stateless sign 1.0 s; stateful sign 28 ms (unbalanced 32), 80 ms (balanced 8), 1.1 s (balanced 12), 20 s
-  (balanced 16), because the authentication path is recomputed from the seed for every signature and nothing is
-  cached; key generation 0.25 s to 22 s the same way; SHRINCS verify 0.3 ms.
+  verify 0.3 ms. SHRINCS signing before NL-1437 recomputed every tree from the seed: stateless 1.0 s, stateful
+  28 ms (unbalanced 32) to 20 s (balanced 16), key generation 0.25 s to 22 s. With the tree cache a stateful
+  signature takes 0.15-0.2 ms at any depth ("The cached signer" below).
 - `P2mrSpendVerifier` implements the opcodes of the wallet's templates, of the vectors and of the channel scripts
   of §9 (`OP_SIZE`, `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`). Its relay-policy mode applies MINIMALDATA; `OP_IF` is
   not implemented, so MINIMALIF has nothing to check.
@@ -149,7 +149,67 @@ nothing resolves them in the node.
   `OP_SUCCESSx` or an unknown key type is refused, because consensus would let anyone spend it. The unchecked
   factories are named `Unsafe...`. Any other opcode is
   `UnsupportedOpcode`, never a pass. It is a self-check, not a consensus implementation.
-- The stateful tree is capped at 2^16 one-time keys (`ShrincsConstants.DefaultMaxLeaves`).
+- The stateful tree is capped at 2^20 one-time keys (`ShrincsConstants.DefaultMaxLeaves`, 2^16 before NL-1437).
+  The cap is build time, not memory: see "The cached signer".
+
+### The cached signer (NL-1437, as built)
+
+`ShrincsTreeCache` (Infrastructure.Bitcoin `Crypto/Shrincs/`, options `ShrincsTreeCacheOptions`) keeps the
+**public** nodes of each key's trees in memory; `ShrincsService` owns one and it is on by default, so the probe,
+the py-pqln peer and the node all use it. The builders are `Shrincs.Cached.cs`.
+
+- **What a signature costs now.** The WOTS+C one-time signature (the grinding and 32 hash chains) and a copy of
+  the authentication path from the cache. No tree node is hashed.
+- **Balanced tree of depth d.** The cache keeps every node of depths `0 .. d - k` (the "top": 32 bytes per bottom
+  subtree) and all nodes of the last `MaxSubtreesPerKey` (2) bottom subtrees of height `k` (`SubtreeHeight`, 8) it
+  signed in. Entering a new subtree computes its 2^k one-time public keys once, on several threads (0.1 ms at
+  depth 8, 4-20 ms above), so counters used in order pay that once per 256 signatures. `k` grows by itself when
+  the top would take more than a quarter of the budget (from depth 27 at the default budget).
+- **Unbalanced tree of depth d.** Its `d + 1` leaves and its spine: 2 x (d + 1) x 16 bytes. Every path is a read.
+- **Stateless path.** The top XMSS tree of the hypertree (layer 4, tree 0, 512 one-time keys, 16 KiB) is the same
+  for every signature of a key and is kept; the four lower trees depend on the message and are built on several
+  threads. FORS is unchanged.
+- **Only public nodes.** One-time public keys and hashes of two nodes, all of them values a verifier recomputes
+  from signatures. No seed, no chain value below a chain's end, no counter. A builder copies the 16-byte secret
+  seed once for its worker threads and wipes the copy before it returns.
+- **Never authoritative.** The cache does not know which counters were used and is never asked: the service
+  claims the counter in the counter store first (§7), then signs. An entry is checked against the roots in the
+  secret key when it is built (a key whose trees do not hash to its roots is not cached), a bottom subtree
+  against its root in the top, and `ShrincsService` verifies every signature made with the cache before it
+  returns it; one that does not verify drops the key's nodes and is made again from the seed. `Clear` and
+  `Remove` are always safe; an evicted or dropped key is rebuilt by its next signature. A build holds a lock of
+  its own key only, so a cold build of a large tree (15 s at depth 20) never delays another key.
+- **Budget.** `MaxBytes`, default 64 MiB for all keys together, least recently used key evicted first; a key that
+  alone exceeds it is not kept. A channel key (balanced 8, the py-pqln parameters) takes 24 KiB with its
+  stateless top, so the default holds about 2,700 keys, 500 channels' worth. `MaxBytes = 0` keeps nothing: a
+  stateful signature then computes its path from the seed as without a cache (building the whole tree for one
+  path would cost more), and only key generation and the stateless path build in parallel; `Enabled = false` is
+  the old single-threaded code throughout.
+- **Byte-exact.** `ShrincsTreeCacheTests`: both specification CSV fingerprints regenerated through the cache
+  (cold and warm), and for 14 structures (balanced 1-10 with subtree heights 1-8, unbalanced 1-255) random keys
+  signed at both sides of every boundary (first and last counter, a bottom subtree, the half of the tree, the last
+  subtree) and at random counters, in both directions, by a cache that key generation filled, by one the first
+  signature built and by none: the three signatures are equal. Also the stateless path, a dropped cache, a budget
+  too small, a damaged secret key, 256 concurrent signatures and the service with and without the cache.
+
+Measured on Apple silicon (28 threads; `ShrincsTreeCacheTests.Benchmark`, Explicit):
+
+| Tree | Key generation | Stateful signature | First in a new subtree | Rebuild after a drop | Cache | Before: keygen / signature |
+|---|---|---|---|---|---|---|
+| balanced 8 (py-pqln) | 13 ms | 0.15 ms | - | 9 ms | 24 KiB | 165 ms / 51 ms |
+| balanced 12 | 74 ms | 0.21 ms | 4 ms | 80 ms | 32 KiB | 886 ms / 771 ms |
+| balanced 16 | 1.2 s | 0.18 ms | 20 ms | 1.3 s | 40 KiB | 12.8 s / 12.6 s |
+| balanced 20 | 14.8 s | 0.17 ms | 7 ms | 14.9 s | 160 KiB | not run (about 200 s each) |
+| unbalanced 32 | 32 ms | 0.22 ms | - | 1 ms | 17 KiB | 118 ms / 7 ms |
+| unbalanced 255 | 15 ms | 0.14 ms | - | 5 ms | 24 KiB | 159 ms / 44 ms |
+
+A stateless signature takes 120-155 ms (630 ms before). The cache sizes include the 16 KiB stateless top.
+
+**The tree cap.** Memory no longer limits a tree (32 bytes per 256 leaves). Time does: every leaf is one WOTS+C
+public key, about 0.33 ms of one core, and the root needs all of them, at key generation and again at the first
+signature after a restart or an eviction, because the cache is memory only. 2^20 leaves are 15 s on this machine
+and about 6 minutes on one core; each further level doubles it. So the default cap is 2^20; a host that wants
+more passes `maxLeaves`, and should first persist the public nodes (NL-1456).
 
 ## 5. Vector results (byte-exact)
 
@@ -196,8 +256,9 @@ The rules, as built after the adversarial review of 2026-12-09 (NL-1445):
 
 - **One store, bound at construction.** `IShrincsService` and `IP2mrSigner` take no counter and no store: the
   SHRINCS service gets one `IShrincsCounterStore` when it is built (the container's), and a caller cannot pick
-  another. The node's container holds `UnconfiguredShrincsCounterStore`, which refuses everything, until it has a
-  database store (NL-1438). The in-memory store is internal, for tests.
+  another. A container without a store gets `UnconfiguredShrincsCounterStore`, which refuses everything; the
+  node's container holds the database store (NL-1438, below), which refuses everything too unless the
+  experimental gate is open. The in-memory store is internal, for tests.
 - **Missing state is a refusal, never a fresh start.** A key has state only after `RegisterKeyAsync`, called once
   when the key is generated. A claim for an unregistered key, or over a missing, empty, foreign or damaged
   journal, throws `ShrincsStateException`, whatever the exhaustion policy. Signing statelessly then is a separate,
@@ -222,24 +283,134 @@ one (duplicate lines and upper-case keys cannot lower it); a last line without i
 returned and is dropped; a damaged line elsewhere refuses. Processes are kept apart by a lock file created
 exclusively, not by share modes or advisory locks; a lock left by a dead process refuses until a human removes it.
 
-### How it fits the node (P3 work, not built)
+### The database counter store (NL-1438, as built)
 
-It is the pattern of `IChannelSignerGuardStore` (NL-1345) and `IChannelKeyIndexStore` (NL-1388):
+It follows `IChannelSignerGuardStore` (NL-1345) and `IChannelKeyIndexStore` (NL-1388).
 
-- A table `ShrincsKeyCounters` (`PublicKey` primary key, `NextCounter`, `Capacity`, `StatelessOnly`, owner columns)
-  and `ShrincsCounterClaims` (`PublicKey`, `Counter`, `MessageDigest`), a repository behind the Domain port,
-  forwarded by every `IUnitOfWork` wrapper (the interface default throws, as for the signer guards, so a signer
-  over a wrapper that forgot it refuses to sign).
-- A claim is one conditional update (`NextCounter = NextCounter + 1 WHERE NextCounter = expected`) with its claim
-  row in one transaction, **checked by the node write fence before the commit** (`FencedWrite`, NL-1342) and
-  committed before the signature leaves the signer. A fenced or failed write refuses the signature.
-- A second process over the same database cannot hand out the same counter: the conditional update fails and the
-  claim is retried from the new value (as the `LedgerSeq` concurrency token does for the accounting sealer).
-- **Restore is the dangerous case.** Counters must never come back from a backup. `restorechanbackup`, a restored
-  database and a key file moved to another machine must set `StatelessOnly` for every key before the node signs.
-  The start-up check that today raises the channel key index past `channel.backup` (`BackupFileKeyIndexGuard`) is
-  the place for it.
-- For channel keys §8.3 ties the counter to the commitment number as well.
+**Tables** (migration `AddShrincsCounters`, all three providers):
+
+- `ShrincsCounters`: `PublicKey` (48 bytes, primary key), `NextCounter`, `StatelessOnly`, `StatelessOnlyReason`.
+  One row per key registered in this database. `NextCounter` only rises, the mark is never cleared, no row is
+  deleted.
+- `ShrincsCounterClaims`: `PublicKey`, `Counter` (together the primary key), `MessageDigest`, a unique index on
+  (`PublicKey`, `MessageDigest`), a foreign key to the counter row. One row per counter handed out, insert only.
+
+**Code.** Domain ports `IShrincsCounterDbRepository` (behind `IUnitOfWork.ShrincsCounterDbRepository`; the
+interface default throws, so a wrapper that forgot it refuses to sign; `UnitOfWork`, `CrashingUnitOfWork` and the
+harness's `HookedUnitOfWork` forward it) and `IShrincsRestoreGuard`; `ShrincsCounterDbRepository` and the
+singleton `ShrincsCounterDbStore` (`IShrincsCounterStore` and `IShrincsRestoreGuard`; one scope per call) in
+Infrastructure.Repositories `Database/Crypto/`. `IShrincsCounterStore` itself is unchanged.
+
+**A claim** is one transaction through `FencedWrite`:
+
+1. A write to the key's row that changes nothing (`SET NextCounter = NextCounter`). It takes the row's write lock
+   (the database's in SQLite), so claims of one key run one after the other across connections and processes. No
+   row: refused, the key was never registered here.
+2. Under the lock the row is read and checked: marked `StatelessOnly` is refused; a negative counter, or a
+   highest claimed counter other than `NextCounter - 1`, is refused as damaged (a counter set back, claims gone).
+3. A claim row with the same digest: its counter is returned and nothing is written (the idempotent re-sign of
+   the file store's digest rule; stateful signing is deterministic, so it is the same signature).
+4. No counter below the capacity: null (exhausted).
+5. Otherwise `NextCounter = c + 1 WHERE NextCounter = c AND NOT StatelessOnly`, which must change one row, and
+   the claim row (`c`, digest) is inserted. The claims' primary key makes a counter claimed twice a constraint
+   violation whatever the code above did.
+6. `INodeWriteFence.CheckSaveAsync` on that transaction, then the commit. A refusal rolls everything back. The
+   fence is asked for a claim that only reads too: a fenced process gets no counter, new or old.
+
+Two rules around it (review fixes, 2026-12-10):
+
+- **A context of its own.** Every write of the repository refuses when its context already has an open
+  transaction or staged changes. Inside a caller's transaction the claim would not be committed when the call
+  returns, so a rollback after the signature would hand the counter out again, and the claim's save would flush
+  the caller's changes. The store opens a scope per call.
+- **Durable when it returns.** On Postgres every write transaction runs `SET LOCAL synchronous_commit = on`,
+  whatever the session or server default is (proved against a session set to `off`). SQLite runs
+  `synchronous=FULL`. On SQL Server the database must not force delayed durability
+  (`DELAYED_DURABILITY = FORCED`); that is not checked.
+
+**In `ShrincsService`.** With a node write fence every signature, stateless ones included, asks
+`CheckEffectAsync(Sign)` first, as `LocalLightningSigner` does: a fenced process signs nothing and is refused
+before it claims. After the claim is committed the service asks the store once more
+(`IShrincsSigningGate`): a restore detected between the claim and the signature still stops the signature (the
+counter is lost either way).
+
+The claim is committed when `ClaimAsync` returns, which is before `ShrincsService` signs. A crash after the
+commit burns the counter: after the restart another message gets the next one, and only the message it was
+claimed for can still use it. Counters are gap-free and never decrease.
+
+**Registration.** `RegisterKeyAsync` inserts the row once, for a key generated just now. A key that has a row in
+any state is refused. A claim or a peek for a key without a row is refused: never counter 0.
+
+**Restore: `StatelessOnly`.** Counters must never come back from a backup. `IShrincsRestoreGuard` marks keys; a
+marked key is refused by every stateful call (`SignStatefulAsync` with either exhaustion policy, the peek, a new
+registration) and signs only through `SignStateless`. Every path found that brings back old state, or shows that
+this database is older than the node's history, marks **every** key of the database
+(`MarkAllStatelessOnlyAsync`, reasons in Application `Channels/Backup/ShrincsRestoreReasons`):
+
+| Path | Where | When | If the mark fails |
+|---|---|---|---|
+| `restorechanbackup` (IPC 23) and LND gRPC `RestoreChannelBackups` | `ChannelRestoreService.RestoreAsync` | a channel is about to be restored, inside the key index hold, before anything is written | the restore aborts, nothing written |
+| peer storage | `PeerStorageService.HandleRetrievalAsync` | a peer hands back a backup of ours naming channels the database lacks (the blob the operator then restores with `restorechanbackup`) | logged; see below |
+| start-up backup check | `BackupFileKeyIndexGuard.RaiseAsync` | `channel.backup` holds channels the database lacks | logged; see below |
+| data loss | `ChannelReestablishMessageHandler.PersistDataLossAsync` | a peer's `channel_reestablish` proves our state is older than its own (the only detector of a database rolled back to a snapshot); the mark is asked for **before** the channel's data-loss flag is saved | logged; written after a restart, see below |
+| a saved data-loss flag | `ShrincsCounterDbStore`, before the first counter of a process | a channel that is not Closed or Stale carries the data-loss flag (a proven data loss or a restored recovery channel) while a key may still sign statefully: an earlier mark was never written | nothing is handed out until the check passes |
+| a key with unknown history | `IShrincsRestoreGuard.ImportStatelessOnlyAsync` | any key not generated just now (an imported or re-derived key, a key of a restored channel): the caller's duty; nothing in the node imports SHRINCS keys yet | the import fails |
+
+A mark that cannot be written (a fenced process, a database error) latches the store: from the moment a restore
+is detected until a mark is committed, this process hands out no counter at all. Marks that run at once never
+reopen it for each other: each has a sequence number, and the store is open only when none is pending and the
+latest failure is older than the latest commit. The latch is memory; what survives a restart is the evidence. The
+backup file and the peer's copy are found again by their detectors. A proven data loss is seen only once (a
+Failed channel is answered with its error from then on), so its flag on the channel row is the evidence: the
+store reads it before the first counter of every process and marks then. Until that channel is Closed, every
+start marks the keys registered since, which is the cautious side: a node with an unresolved data loss has a
+database it cannot trust.
+
+A database without a key that may still sign statefully needs no write: the mark is one plain read, without a
+transaction or the fence, so `restorechanbackup` on a node that never used SHRINCS is not held up by it. With
+such a key the restore still fails closed. Marks are written under the fence, but the guard is not behind the
+experimental gate: marking only ever takes signing away.
+
+**Replication (a requirement on the host).** A counter that was committed and then lost is a key used twice, and
+nothing in one database can see its own missing tail. `SET LOCAL synchronous_commit = on` makes the claim wait
+for the primary's flush and for a synchronous standby when one is configured; it cannot make an asynchronous
+replica current. **Stateful SHRINCS signing requires that no instance is ever promoted from an asynchronous
+replica, and that no database is restored from a snapshot, without marking every key stateless-only first**: run
+synchronous replication (a quorum that includes every promotable standby) or do not promote. This is the durable
+commit rule of `INodeWriteFence` (NL-1378), with a worse failure: there a lost write loses a state, here it
+gives away a key. A guard that would find such a replacement by itself (a database generation checked against a
+file on the host) is designed and not built: NL-1457.
+
+What the marks do not cover (NL-1457): a database restored from a snapshot, or a standby promoted from an
+asynchronous replica, is seen only when one of the detectors
+above fires (no channel proves data loss on a node without channels), and a restore into a **fresh** database has
+no rows to mark, so whatever re-derives the keys of restored channels must import them with
+`ImportStatelessOnlyAsync` and never register them. The channel key index raise (NL-1392) keeps new channels on
+new indexes, hence new keys.
+
+**In the node.** `AddRepositoriesInfrastructureServices` replaces `UnconfiguredShrincsCounterStore` with
+`ShrincsCounterDbStore`, which is behind the experimental gate: it registers keys and hands out counters only
+with `Shrincs:CounterStore=Database` (`ShrincsOptions`) **and** `Features:AllowExperimentalFeatures=true`.
+Without both, which is the default, every call refuses before any database access, as before. The section is
+validated at the start and by `--check-config`: `Database` without the feature gate, or an unknown store, is an
+error. The config template writes `"Shrincs": { "CounterStore": "None" }`. Nothing in the node calls the SHRINCS
+service.
+
+**Proofs.** `Integration.Tests/Persistence/ShrincsCounterStoreProof`, run on a SQLite file
+(`ShrincsCounterStoreSqliteTests`) and on Postgres (`Docker/ShrincsCounterPostgresTests`, cluster suite
+`postgres`), every "process" a service provider with connections of its own: two processes racing claims (four
+workers, shared and own digests: one counter per digest, no counter twice, no gap), a crash between claim and
+sign, a fenced process (no new counter, no old counter, no registration, no signature, nothing written), the
+idempotent re-sign, an exhausted key, a key registered twice, an unregistered key, a damaged row, stateless-only
+keys, the closed gate, the latch, and the service signing through the database; since the review also a mark of
+everything racing claims in two processes, eight registrations of one key at once, a write inside a caller's
+transaction or unit of work, a failed data-loss mark written after the restart, a closed data-loss channel, a
+database without stateful keys under a refusing fence, and (Postgres) `synchronous_commit` inside each write
+transaction of a session set to `off`. `ShrincsCounterDbStoreLatchTests` drives concurrent marks by hand. The
+restore hooks have unit tests in Application.Tests; the gate and the validation in `NodeServiceExtensionsTests`
+and `ConfigurationCheckTests`; the fenced signature and the gate after the claim in `ShrincsServiceTests`.
+
+For channel keys §8.3 ties the counter to the commitment number as well; that is P3 work.
 
 ### P-521 is not constant-time: a hard blocker (NL-1436)
 
@@ -563,6 +734,7 @@ one stateful SHRINCS and one P-521 signature per side, byte for byte.
 | Phase | State | Content |
 |---|---|---|
 | P0 crypto | built (NL-1431, NL-1432) | P-521 Schnorr, SHRINCS, the combiner, the counter port and two stores |
+| node pieces | built (NL-1437, NL-1438) | the cached signer (§4), the database counter store under the write fence with the restore marks (§7); follow-ups NL-1456..NL-1458 |
 | P1 scripts | built (NL-1433) | output, addresses, tree, control block, sighash, spend verifier |
 | P2 wallet | built as a tool (NL-1434) | spend builder, network constants, `p2mr-probe`, live proof; follow-ups NL-1436..NL-1439 |
 | P3 channel type | design (NL-1435) | §8; not scheduled |
@@ -573,8 +745,9 @@ one stateful SHRINCS and one P-521 signature per side, byte for byte.
 
 1. **Which rules survive.** The network follows a sketch that is still moving. What is the trigger to re-pin and
    re-run the vectors, and who watches the branch?
-2. **Stateful or stateless commitments** (§8.3): needs a measured cached-tree signer and a tuned stateless signer
-   before deciding. Is a re-key by splice acceptable as the normal end of a tree?
+2. **Stateful or stateless commitments** (§8.3): the cached signer is measured (§4: 0.15-0.2 ms stateful at any
+   depth, 120-155 ms stateless), so stateful signing is fast enough for a channel and the limit is the tree's
+   size and its rebuild time. Is a re-key by splice acceptable as the normal end of a tree?
 3. **The ECC leaf on the funding output** (§8.1 option 2): cheaper closes against a classical spending path until
    the Tripwire. Default off?
 4. **No second-level HTLC transactions** (§8.3): is the larger `cltv_expiry_delta` acceptable for an experimental
@@ -582,8 +755,8 @@ one stateful SHRINCS and one P-521 signature per side, byte for byte.
 5. **TRUC and pay-to-anchor on SHRINCSNET**: does the fork's policy relay a zero-fee v3 parent with a P2MR child?
 6. **Watchtowers**: a penalty needs a signature of our static revocation key, so a pre-signed penalty per
    commitment would cost one one-time key each. A tower key as a third leaf?
-7. **Counter state and backups**: is `StatelessOnly` after any restore enough, or do we also want the peer to hold
-   our counter (peer storage) to detect a rollback before signing?
+7. **Counter state and backups**: `StatelessOnly` is set by every restore path found (§7). Is that enough, or do
+   we also want the peer to hold our counter (peer storage) to detect a rollback before signing (NL-1457)?
 8. **Hybrid or SHRINCS-only keys** for channels: 0x07 adds 196 bytes per signature and two more keys to manage, and
    protects against a break of SHRINCS (a draft) as long as an elliptic curve holds.
 9. **P-521 arithmetic**: keep the BigInteger code (slow, not constant-time), port a fixed-limb implementation, or

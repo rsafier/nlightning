@@ -102,6 +102,26 @@ public class ConfigurationCheckTests
                                     || f.Contains(key.Split(':')[^1], StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Given_TheShrincsSection_When_Checked_Then_TheTemplateIsOffAndABadSettingIsReported()
+    {
+        // Arrange (NL-1438): the template writes the section with the store off
+        var template = BuildTemplateConfiguration("regtest");
+        var withoutGate = BuildTemplateConfiguration("regtest", ("Shrincs:CounterStore", "Database"));
+        var unknown = BuildTemplateConfiguration("regtest", ("Shrincs:CounterStore", "File"));
+        var enabled = BuildTemplateConfiguration("regtest", ("Shrincs:CounterStore", "Database"),
+                                                 ("Node:Features:AllowExperimentalFeatures", "true"));
+
+        // Act & Assert
+        Assert.Equal("None", template["Shrincs:CounterStore"]);
+        Assert.Empty(ConfigurationCheck.Run(template, "regtest"));
+        Assert.Contains(ConfigurationCheck.Run(withoutGate, "regtest"),
+                        f => f.Contains("Shrincs", StringComparison.Ordinal)
+                          && f.Contains("AllowExperimentalFeatures", StringComparison.Ordinal));
+        Assert.Contains(ConfigurationCheck.Run(unknown, "regtest"), f => f.Contains("Shrincs", StringComparison.Ordinal));
+        Assert.Empty(ConfigurationCheck.Run(enabled, "regtest"));
+    }
+
     [Theory]
     [InlineData("FeeEstimation:CacheExpiration", "1h30m")]
     [InlineData("FeeEstimation:CacheExpiration", "300")]

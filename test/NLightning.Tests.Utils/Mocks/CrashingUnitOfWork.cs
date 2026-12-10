@@ -69,6 +69,8 @@ public sealed class CrashingUnitOfWork(IUnitOfWork inner, int crashAtSave) : IUn
     public IChannelSigningInfoDbRepository ChannelSigningInfoDbRepository => inner.ChannelSigningInfoDbRepository;
     public IChannelSignerGuardDbRepository ChannelSignerGuardDbRepository => inner.ChannelSignerGuardDbRepository;
     public IChannelKeyIndexDbRepository ChannelKeyIndexDbRepository => inner.ChannelKeyIndexDbRepository;
+    public Domain.Crypto.Interfaces.IShrincsCounterDbRepository ShrincsCounterDbRepository =>
+        inner.ShrincsCounterDbRepository;
     public Domain.Node.Credentials.IMacaroonRootKeyDbRepository MacaroonRootKeyDbRepository =>
         inner.MacaroonRootKeyDbRepository;
 

@@ -56,6 +56,52 @@ public partial class ChannelRestoreServiceTests
     }
 
     [Fact]
+    public async Task Given_ARestoredChannel_When_Restored_Then_TheShrincsKeysAreMarkedStatelessOnlyFirst()
+    {
+        // Arrange (NL-1438): the mark is written before any channel is stored
+        var ct = TestContext.Current.CancellationToken;
+        var backup = await ExportAsync(ct, (1, false));
+        var savesAtMark = -1;
+        var shrincs = new Mock<Domain.Crypto.Interfaces.IShrincsRestoreGuard>();
+        shrincs.Setup(s => s.MarkAllStatelessOnlyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+               .Callback(() => savesAtMark = _saves)
+               .ReturnsAsync(2);
+        var service = CreateService(shrincsRestoreGuard: shrincs.Object);
+
+        // Act: the first restore stores the channel; the second finds it and restores nothing
+        var first = await service.RestoreAsync(backup, ct);
+        await service.RestoreAsync(backup, ct);
+
+        // Assert
+        Assert.Equal(ChannelRestoreAction.Restore, Assert.Single(first.Channels).Action);
+        Assert.Equal(0, savesAtMark);
+        shrincs.Verify(s => s.MarkAllStatelessOnlyAsync(ShrincsRestoreReasons.ChannelBackupRestore,
+                                                        It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Given_AShrincsMarkThatFails_When_Restored_Then_TheRestoreAbortsAndWritesNothing()
+    {
+        // Arrange: fail closed, like the key index raise
+        var ct = TestContext.Current.CancellationToken;
+        var backup = await ExportAsync(ct, (1, false));
+        var shrincs = new Mock<Domain.Crypto.Interfaces.IShrincsRestoreGuard>();
+        shrincs.Setup(s => s.MarkAllStatelessOnlyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+               .ThrowsAsync(new NodeFencedException("fenced"));
+        var service = CreateService(shrincsRestoreGuard: shrincs.Object);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<ChannelBackupException>(() => service.RestoreAsync(backup, ct));
+
+        // Assert
+        Assert.Contains("Nothing was restored", exception.Message);
+        Assert.Contains("SHRINCS", exception.Message);
+        Assert.Equal(0, _saves);
+        Assert.Empty(_storedChannels);
+        Assert.Empty(_connects);
+    }
+
+    [Fact]
     public async Task Given_AFencedProcess_When_Restored_Then_TheRestoreAbortsBeforeTheKeyManagerMoves()
     {
         // Arrange: the database's mark is behind the node write fence (NL-1342), so the reserver's raise is refused

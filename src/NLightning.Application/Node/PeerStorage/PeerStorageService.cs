@@ -96,6 +96,7 @@ public sealed partial class PeerStorageService : IPeerStorageService, IDisposabl
     private int _roundRunning;
     private volatile bool _disposed;
     private volatile bool _backupsHeld;
+    private readonly Domain.Crypto.Interfaces.IShrincsRestoreGuard? _shrincsRestoreGuard;
 
     /// <summary>At most this many peers' blobs are held while no channel with the peer exists (64 KiB each).</summary>
     internal const int MaxPendingWithoutChannel = 64;
@@ -118,8 +119,10 @@ public sealed partial class PeerStorageService : IPeerStorageService, IDisposabl
     public PeerStorageService(IServiceScopeFactory scopeFactory, IPeerBackupBlobProvider blobProvider,
                               IChannelMemoryRepository channelMemoryRepository, IOptions<NodeOptions> nodeOptions,
                               ILogger<PeerStorageService> logger, IOptions<PeerStorageOptions>? options = null,
-                              TimeProvider? timeProvider = null, INodeWriteFence? writeFence = null)
+                              TimeProvider? timeProvider = null, INodeWriteFence? writeFence = null,
+                              Domain.Crypto.Interfaces.IShrincsRestoreGuard? shrincsRestoreGuard = null)
     {
+        _shrincsRestoreGuard = shrincsRestoreGuard;
         _writeFence = writeFence;
         _scopeFactory = scopeFactory;
         _blobProvider = blobProvider;
@@ -493,7 +496,13 @@ public sealed partial class PeerStorageService : IPeerStorageService, IDisposabl
 
             // Before anything can be sent: the peer's copy proves the data loss and must not be overwritten
             if (unknownChannels.Count > 0)
+            {
                 _backupsHeld = true;
+
+                // The database is older than what the peer holds: its SHRINCS counters are not trusted (NL-1438)
+                await Channels.Backup.ShrincsRestoreReasons.MarkAllAsync(
+                    () => _shrincsRestoreGuard, Channels.Backup.ShrincsRestoreReasons.PeerStorageAhead, _logger);
+            }
 
             var receivedAt = _timeProvider.GetUtcNow();
             _retrievals[peerId] = new PeerBackupRetrieval(peerId, receivedAt, blob.Length, contents, matchesLastSent,

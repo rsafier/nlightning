@@ -375,6 +375,22 @@ public static class NodeServiceExtensions
         // BOLT 1 peer storage (wave rf1 R2, NL-010): after the backup services, so a static-channel-backup blob
         // provider registered there would win over the default channel list (TryAdd keeps the first)
         services.Configure<PeerStorageOptions>(configuration.GetSection(PeerStorageOptions.SectionName));
+
+        // The experimental SHRINCS signer (NL-1438): off unless Shrincs:CounterStore=Database and
+        // Features:AllowExperimentalFeatures; the database counter store itself comes with the repositories
+        // Checked at the start and by --check-config: the database store without the experimental gate is an error
+        services.AddOptions<ShrincsOptions>()
+                .Bind(configuration.GetSection(ShrincsOptions.SectionName))
+                .Validate<IOptions<NodeOptions>>((options, node) =>
+                 {
+                     var errors = options.GetValidationErrors(node.Value.Features);
+                     if (errors.Count > 0)
+                         throw new OptionsValidationException(ShrincsOptions.SectionName, typeof(ShrincsOptions),
+                                                              errors);
+
+                     return true;
+                 })
+                .ValidateOnStart();
         if (!signingOptions.IsVls)
             services.AddPeerStorageServices();
         // listpeerstorage (wave lh1 L4, ClientCommand 32, NL-432)

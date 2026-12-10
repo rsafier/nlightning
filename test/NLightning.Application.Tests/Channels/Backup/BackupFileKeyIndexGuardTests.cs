@@ -109,6 +109,32 @@ public sealed class BackupFileKeyIndexGuardTests : IDisposable
         Assert.Equal(ChannelKeyIndexHold.AwaitingRestoreReason, _gate.HoldReason);
     }
 
+    [Fact]
+    public async Task Given_ABackupAheadOfTheDatabase_When_Started_Then_TheShrincsKeysAreMarkedStatelessOnly()
+    {
+        // Arrange (NL-1438): a database older than the backup file cannot be trusted with one-time counters
+        var ct = TestContext.Current.CancellationToken;
+        var shrincs = new Mock<Domain.Crypto.Interfaces.IShrincsRestoreGuard>();
+        var guard = new BackupFileKeyIndexGuard(_node.CreateService(), _reserver.Object, _gate, NullLogger.Instance,
+                                                shrincs.Object);
+        await WriteBackupAsync(ct, 3);
+        _rows.Add((new ChannelId(Enumerable.Repeat((byte)3, 32).ToArray()), 3u, ChannelState.Open));
+
+        // Act: every backed-up channel is stored, then one is missing; a failing mark does not stop the start
+        await guard.RaiseAsync(_file, BitcoinNetwork.Regtest.ChainHash, _node.KeyManager.NodeId, _channels.Object, ct);
+        shrincs.VerifyNoOtherCalls();
+        _rows.Clear();
+        shrincs.Setup(s => s.MarkAllStatelessOnlyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+               .ThrowsAsync(new IOException("database"));
+        var raised = await guard.RaiseAsync(_file, BitcoinNetwork.Regtest.ChainHash, _node.KeyManager.NodeId,
+                                            _channels.Object, ct);
+
+        // Assert
+        Assert.Equal(3u, raised);
+        shrincs.Verify(s => s.MarkAllStatelessOnlyAsync(ShrincsRestoreReasons.BackupFileAhead,
+                                                        It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     private BackupFileKeyIndexGuard Guard() =>
         new(_node.CreateService(), _reserver.Object, _gate, NullLogger.Instance);
 

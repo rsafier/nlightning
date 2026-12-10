@@ -66,6 +66,11 @@ public interface IUnitOfWork : IDisposable
     IChannelKeyIndexDbRepository ChannelKeyIndexDbRepository =>
         throw new NotSupportedException("This unit of work does not store the channel key index high-water mark.");
 
+    // The one-time counters of SHRINCS keys (NL-1438, migration AddShrincsCounters); the default is for test doubles
+    // that store none (a SHRINCS service over them then refuses every stateful signature)
+    Crypto.Interfaces.IShrincsCounterDbRepository ShrincsCounterDbRepository =>
+        throw new NotSupportedException("This unit of work does not store SHRINCS counters.");
+
     // BOLT 7 graph (migration AddGossipGraph)
     IGraphDbRepository GraphDbRepository { get; }
 

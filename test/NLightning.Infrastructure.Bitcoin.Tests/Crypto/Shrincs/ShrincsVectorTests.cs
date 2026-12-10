@@ -181,7 +181,7 @@ public class ShrincsVectorTests
         var seed = new byte[ShrincsConstants.SeedLen];
 
         // Act & Assert
-        Assert.Throws<ArgumentException>(() => Shrincs.KeyGen(seed, ShrincsStructure.Balanced(17)));
+        Assert.Throws<ArgumentException>(() => Shrincs.KeyGen(seed, ShrincsStructure.Balanced(21)));
         Assert.Throws<ArgumentException>(() => Shrincs.KeyGen(seed, ShrincsStructure.Balanced(64)));
         Assert.Throws<ArgumentException>(() => Shrincs.KeyGen(seed.AsSpan(1), ShrincsStructure.Unbalanced(4)));
     }

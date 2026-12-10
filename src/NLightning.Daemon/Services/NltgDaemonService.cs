@@ -470,7 +470,8 @@ public class NltgDaemonService : BackgroundService
         try
         {
             await new BackupFileKeyIndexGuard(backupService, reserver, provider.GetService<IChannelKeyIndexGate>(),
-                                              _logger)
+                                              _logger,
+                                              provider.GetService<Domain.Crypto.Interfaces.IShrincsRestoreGuard>())
                  .RaiseAsync(backupOptions.FilePath, _nodeOptions.BitcoinNetwork.ChainHash,
                              _secureKeyManager.GetNodePubKey(),
                              provider.GetRequiredService<IUnitOfWork>().ChannelDbRepository, cancellationToken);
