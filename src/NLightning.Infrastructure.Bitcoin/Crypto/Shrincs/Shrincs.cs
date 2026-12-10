@@ -20,11 +20,12 @@ using Domain.Crypto.Models;
 /// vectors.
 /// </para>
 /// <para>
-/// Not constant-time, and secrets are wiped on a best-effort basis. Trees are recomputed from the seed for every
-/// signature: nothing is cached.
+/// Not constant-time, and secrets are wiped on a best-effort basis. Without a <see cref="ShrincsTreeCache"/> trees
+/// are recomputed from the seed for every signature; with one, the public nodes are kept and built on several
+/// threads (<c>Shrincs.Cached.cs</c>, NL-1437), and every signature is byte for byte the same either way.
 /// </para>
 /// </remarks>
-internal static class Shrincs
+internal static partial class Shrincs
 {
     private const int N = ShrincsHasher.N;
     private const int WotsChainBits = 4;
@@ -73,7 +74,8 @@ internal static class Shrincs
     /// The seed is not 48 bytes, or the tree has more than <paramref name="maxLeaves"/> one-time keys.
     /// </exception>
     public static (byte[] SecretKey, byte[] PublicKey) KeyGen(ReadOnlySpan<byte> seed, ShrincsStructure structure,
-                                                              ulong maxLeaves = ShrincsConstants.DefaultMaxLeaves)
+                                                              ulong maxLeaves = ShrincsConstants.DefaultMaxLeaves,
+                                                              ShrincsTreeCache? cache = null)
     {
         if (seed.Length != ShrincsConstants.SeedLen)
             throw new ArgumentException("A SHRINCS seed is 48 bytes", nameof(seed));
@@ -85,6 +87,12 @@ internal static class Shrincs
 
         var secretKey = new byte[ShrincsConstants.SecretKeyLen];
         seed.CopyTo(secretKey);
+        if (cache is not null)
+        {
+            KeyGenCached(hasher, skSeed, structure, secretKey, cache);
+            return (secretKey, PublicKeyFromSecretKey(secretKey));
+        }
+
         XmssRootAndPath(hasher, skSeed, SphxLayerCount - 1, 0, 0, secretKey.AsSpan(SlRootOffset, N), default);
         structure.ToBytes().CopyTo(secretKey, StructureOffset);
         FxmssNode(hasher, skSeed, 0, FxmssHeight, structure.IsBalanced, structure.Depth,
@@ -122,7 +130,7 @@ internal static class Shrincs
     /// <param name="optRand">16 bytes of randomness for the stateless path; null makes it deterministic.</param>
     public static byte[] Sign(ReadOnlySpan<byte> message, ReadOnlySpan<byte> context, ReadOnlySpan<byte> secretKey,
                               ulong? stateCounter, ReadOnlySpan<byte> optRand = default,
-                              ulong maxLeaves = ShrincsConstants.DefaultMaxLeaves)
+                              ulong maxLeaves = ShrincsConstants.DefaultMaxLeaves, ShrincsTreeCache? cache = null)
     {
         if (context.Length > ShrincsConstants.MaxContextLen)
             throw new ArgumentException("A SHRINCS context is at most 255 bytes", nameof(context));
@@ -142,7 +150,7 @@ internal static class Shrincs
             var stateless = new byte[ShrincsConstants.StatelessSignatureLen];
             stateless[0] = FxmssHeight;
             SlhDsaSign(hasher, BoundMessage(context, sfRoot, message), skSeed, skPrf, slRoot, optRand,
-                       stateless.AsSpan(1));
+                       stateless.AsSpan(1), cache, cache?.GetStatelessTop(hasher, secretKey));
             return stateless;
         }
 
@@ -161,8 +169,13 @@ internal static class Shrincs
         Span<byte> indexBytes = stackalloc byte[8];
         BinaryPrimitives.WriteUInt64BigEndian(indexBytes, leafIndex);
         indexBytes[^indexLen..].CopyTo(signature.AsSpan(1 + N));
-        FxmssSign(hasher, digest, skSeed, leafIndex, leafHeight, structure.IsBalanced, structure.Depth,
-                  signature.AsSpan(1 + N + indexLen));
+        var fxmss = signature.AsSpan(1 + N + indexLen);
+        if (cache is not null && cache.TryWriteAuthPath(hasher, secretKey, structure, stateCounter.Value,
+                                                        fxmss[WotsCSignatureSize..]))
+            WotsCSign(hasher, digest, skSeed, leafHeight, leafIndex, structure.IsBalanced, structure.Depth, fxmss);
+        else
+            FxmssSign(hasher, digest, skSeed, leafIndex, leafHeight, structure.IsBalanced, structure.Depth, fxmss);
+
         return signature;
     }
 
@@ -386,7 +399,8 @@ internal static class Shrincs
     }
 
     private static void HypertreeSign(ShrincsHasher hasher, ReadOnlySpan<byte> message, ReadOnlySpan<byte> skSeed,
-                                      ulong treeIndex, uint leafIndex, Span<byte> output)
+                                      ulong treeIndex, uint leafIndex, Span<byte> output,
+                                      ShrincsTreeCache? cache, byte[][]? cachedTop)
     {
         Span<byte> current = stackalloc byte[N];
         message.CopyTo(current);
@@ -394,8 +408,20 @@ internal static class Shrincs
         {
             var layerSignature = output.Slice(layer * SphxXmssSignatureSize, SphxXmssSignatureSize);
             WotsTwSign(hasher, current, skSeed, layer, treeIndex, leafIndex, layerSignature);
-            XmssRootAndPath(hasher, skSeed, layer, treeIndex, leafIndex, current,
-                            layerSignature[WotsTwChainsSize..]);
+            if (cache is not null)
+            {
+                // The top tree is the same for every signature of a key; the others are built on several threads.
+                var levels = layer == SphxLayerCount - 1 && cachedTop is not null
+                                 ? cachedTop
+                                 : BuildXmssLevels(hasher, skSeed, layer, treeIndex, cache.Parallelism);
+                XmssRootAndPathFromLevels(levels, leafIndex, current, layerSignature[WotsTwChainsSize..]);
+            }
+            else
+            {
+                XmssRootAndPath(hasher, skSeed, layer, treeIndex, leafIndex, current,
+                                layerSignature[WotsTwChainsSize..]);
+            }
+
             leafIndex = (uint)(treeIndex & (XmssLeaves - 1));
             treeIndex >>= SphxXmssHeight;
         }
@@ -494,7 +520,7 @@ internal static class Shrincs
     /// <summary><c>slh_dsa_sign</c> over the already contextualized message.</summary>
     private static void SlhDsaSign(ShrincsHasher hasher, ReadOnlySpan<byte> boundMessage, ReadOnlySpan<byte> skSeed,
                                    ReadOnlySpan<byte> skPrf, ReadOnlySpan<byte> slRoot, ReadOnlySpan<byte> optRand,
-                                   Span<byte> output)
+                                   Span<byte> output, ShrincsTreeCache? cache = null, byte[][]? cachedTop = null)
     {
         var r = ShrincsHasher.RandomizerStateless(skPrf, optRand.IsEmpty ? hasher.PkSeed : optRand, boundMessage);
         var digest = hasher.MessageDigestStateless(r, slRoot, boundMessage);
@@ -504,7 +530,8 @@ internal static class Shrincs
         Span<byte> forsPubkey = stackalloc byte[N];
         ForsSign(hasher, digest.AsSpan(0, ForsDigestSize), skSeed, treeIndex, leafIndex,
                  output.Slice(N, ForsSignatureSize), forsPubkey);
-        HypertreeSign(hasher, forsPubkey, skSeed, treeIndex, leafIndex, output[(N + ForsSignatureSize)..]);
+        HypertreeSign(hasher, forsPubkey, skSeed, treeIndex, leafIndex, output[(N + ForsSignatureSize)..], cache,
+                      cachedTop);
     }
 
     /// <summary><c>slh_dsa_verify</c> over the already contextualized message.</summary>

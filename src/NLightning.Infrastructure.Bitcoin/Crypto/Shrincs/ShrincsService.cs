@@ -17,6 +17,12 @@ using Domain.Exceptions;
 /// The store is the only guard against reusing a one-time key. The service also remembers, per key, which message
 /// each counter signed in this process and refuses another message at a remembered counter, but that is a check on
 /// a faulty store, not a second source of truth: it is lost at every restart.
+/// <para>
+/// The public nodes of each key's trees are kept in a <see cref="ShrincsTreeCache"/> (NL-1437) unless the options
+/// turn it off. The cache never decides a counter: it is asked only after the store committed the claim, a
+/// signature made with it is verified before it is returned, and one that does not verify drops the key's nodes and
+/// is made again from the seed.
+/// </para>
 /// </remarks>
 internal sealed class ShrincsService : IShrincsService
 {
@@ -24,6 +30,7 @@ internal sealed class ShrincsService : IShrincsService
     private readonly Lock _signedLock = new();
     private readonly IShrincsCounterStore _counterStore;
     private readonly ulong _maxLeaves;
+    private readonly ShrincsTreeCache? _cache;
 
     public ShrincsService(IShrincsCounterStore counterStore) : this(counterStore, ShrincsConstants.DefaultMaxLeaves)
     {
@@ -31,16 +38,23 @@ internal sealed class ShrincsService : IShrincsService
 
     /// <param name="counterStore">The durable one-time state of every key this service signs with.</param>
     /// <param name="maxLeaves">The largest stateful tree this instance generates and signs with.</param>
-    public ShrincsService(IShrincsCounterStore counterStore, ulong maxLeaves)
+    /// <param name="cacheOptions">The tree cache; null is the default cache.</param>
+    public ShrincsService(IShrincsCounterStore counterStore, ulong maxLeaves,
+                          ShrincsTreeCacheOptions? cacheOptions = null)
     {
         ArgumentNullException.ThrowIfNull(counterStore);
         _counterStore = counterStore;
         _maxLeaves = maxLeaves;
+        cacheOptions ??= new ShrincsTreeCacheOptions();
+        _cache = cacheOptions.Enabled ? new ShrincsTreeCache(cacheOptions) : null;
     }
+
+    /// <summary>The tree cache, null when it is off (for tests and benchmarks).</summary>
+    internal ShrincsTreeCache? Cache => _cache;
 
     /// <inheritdoc/>
     public (byte[] SecretKey, byte[] PublicKey) GenerateKey(ReadOnlySpan<byte> seed, ShrincsStructure structure) =>
-        Shrincs.KeyGen(seed, structure, _maxLeaves);
+        Shrincs.KeyGen(seed, structure, _maxLeaves, _cache);
 
     /// <inheritdoc/>
     public byte[] GetPublicKey(ReadOnlySpan<byte> secretKey) => Shrincs.PublicKeyFromSecretKey(secretKey);
@@ -118,8 +132,8 @@ internal sealed class ShrincsService : IShrincsService
             byCounter[claimed] = digestHex;
         }
 
-        return new ShrincsSignature(
-            Shrincs.Sign(message.Span, context.Span, secretKey.Span, claimed, default, _maxLeaves), claimed);
+        return new ShrincsSignature(SignWithCache(secretKey.Span, message.Span, context.Span, claimed, default),
+                                    claimed);
     }
 
     /// <inheritdoc/>
@@ -127,22 +141,40 @@ internal sealed class ShrincsService : IShrincsService
                                 byte[]? optRand = null)
     {
         if (optRand is not null)
-            return Shrincs.Sign(message, context, secretKey, null, optRand, _maxLeaves);
+            return SignWithCache(secretKey, message, context, null, optRand);
 
         Span<byte> fresh = stackalloc byte[ShrincsConstants.OptRandLen];
         RandomNumberGenerator.Fill(fresh);
-        return Shrincs.Sign(message, context, secretKey, null, fresh, _maxLeaves);
+        return SignWithCache(secretKey, message, context, null, fresh);
     }
 
     /// <inheritdoc/>
     public byte[] SignStatelessDeterministic(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> message,
                                              ReadOnlySpan<byte> context) =>
-        Shrincs.Sign(message, context, secretKey, null, default, _maxLeaves);
+        SignWithCache(secretKey, message, context, null, default);
 
     /// <inheritdoc/>
     public bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context,
                        ReadOnlySpan<byte> publicKey) =>
         Shrincs.Verify(message, signature, context, publicKey);
+
+    /// <summary>
+    /// Signs with the cached public nodes and checks the result: the cache is an accelerator, so a signature it
+    /// spoiled is never returned. The counter was claimed before this call and is not claimed again.
+    /// </summary>
+    private byte[] SignWithCache(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> message,
+                                 ReadOnlySpan<byte> context, ulong? counter, ReadOnlySpan<byte> optRand)
+    {
+        if (_cache is null)
+            return Shrincs.Sign(message, context, secretKey, counter, optRand, _maxLeaves);
+
+        var signature = Shrincs.Sign(message, context, secretKey, counter, optRand, _maxLeaves, _cache);
+        if (Shrincs.Verify(message, signature, context, Shrincs.PublicKeyFromSecretKey(secretKey)))
+            return signature;
+
+        _cache.Remove(secretKey);
+        return Shrincs.Sign(message, context, secretKey, counter, optRand, _maxLeaves);
+    }
 
     /// <summary>What a claim is recorded under: <c>SHA256(len(context) || context || message)</c>.</summary>
     internal static byte[] MessageDigest(ReadOnlySpan<byte> context, ReadOnlySpan<byte> message)

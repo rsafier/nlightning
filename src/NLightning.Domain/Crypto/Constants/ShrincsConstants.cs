@@ -39,8 +39,11 @@ public static class ShrincsConstants
     public const byte BalancedMaxDepth = 64;
 
     /// <summary>
-    /// The largest stateful tree this implementation builds unless told otherwise: key generation computes every
-    /// leaf, and a stateful signature recomputes its authentication path from the seed.
+    /// The largest stateful tree this implementation builds unless told otherwise: 2^20 one-time keys (NL-1437).
+    /// Key generation computes every leaf, and so does the first signature after a restart, which rebuilds the
+    /// cached public nodes: about 0.33 ms of one core per leaf, so a tree of 2^20 costs about 6 core-minutes
+    /// (15 s on 28 threads) and each further level doubles it. The cache itself is no limit: it keeps 32 bytes per
+    /// 256 leaves.
     /// </summary>
-    public const ulong DefaultMaxLeaves = 1UL << 16;
+    public const ulong DefaultMaxLeaves = 1UL << 20;
 }
