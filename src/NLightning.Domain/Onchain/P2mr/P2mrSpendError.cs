@@ -33,6 +33,12 @@ public enum P2mrSpendError
     EvalFalse,
     CleanStack,
     ValidationWeight,
+
+    /// <summary>A negative operand of <c>OP_CHECKLOCKTIMEVERIFY</c> or <c>OP_CHECKSEQUENCEVERIFY</c>.</summary>
+    NegativeLockTime,
+
+    /// <summary>The transaction's locktime or the input's sequence does not satisfy the script's lock.</summary>
+    UnsatisfiedLockTime,
     EmptyPubKey,
 
     /// <summary>A public key of a known type with the wrong size.</summary>

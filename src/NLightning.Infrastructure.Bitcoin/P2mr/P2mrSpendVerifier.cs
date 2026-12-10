@@ -13,7 +13,8 @@ using Domain.Onchain.P2mr;
 /// <remarks>
 /// The script interpreter covers the opcodes of the wallet's templates and of the consensus test vectors (pushes,
 /// small numbers, <c>OP_DROP</c>, <c>OP_DUP</c>, <c>OP_VERIFY</c>, <c>OP_EQUAL(VERIFY)</c>, <c>OP_NOT</c>,
-/// <c>OP_NUMEQUAL</c>, <c>OP_SHA256</c> and the signature opcodes), not all of tapscript: any other opcode is
+/// <c>OP_NUMEQUAL</c>, <c>OP_SIZE</c>, <c>OP_SHA256</c>, <c>OP_CHECKLOCKTIMEVERIFY</c>,
+/// <c>OP_CHECKSEQUENCEVERIFY</c> and the signature opcodes), not all of tapscript: any other opcode is
 /// <see cref="P2mrSpendError.UnsupportedOpcode"/>, never a pass. It is not a consensus implementation.
 /// </remarks>
 internal sealed class P2mrSpendVerifier
@@ -32,12 +33,21 @@ internal sealed class P2mrSpendVerifier
     private const byte OpVerify = 0x69;
     private const byte OpDrop = 0x75;
     private const byte OpDup = 0x76;
+    private const byte OpSize = 0x82;
     private const byte OpEqual = 0x87;
     private const byte OpEqualVerify = 0x88;
     private const byte OpNot = 0x91;
     private const byte OpNumEqual = 0x9c;
     private const byte OpSha256 = 0xa8;
     private const byte OpCheckSig = 0xac;
+    private const byte OpCheckLockTimeVerify = 0xb1;
+    private const byte OpCheckSequenceVerify = 0xb2;
+    private const int MaxLockTimeNumLen = 5;
+    private const long LockTimeThreshold = 500_000_000;
+    private const uint SequenceFinal = 0xffffffff;
+    private const uint SequenceDisableFlag = 1u << 31;
+    private const uint SequenceTypeFlag = 1u << 22;
+    private const uint SequenceMask = 0x0000ffff;
     private const byte OpCheckSigVerify = 0xad;
     private const byte OpCheckMultisig = 0xae;
     private const byte OpCheckMultisigVerify = 0xaf;
@@ -111,6 +121,8 @@ internal sealed class P2mrSpendVerifier
 
         var leafHash = P2mrMerkle.LeafHash(leafVersion, script);
         var execution = new Execution(this, leafVersion, standard, witnessSize + ValidationWeightOffset,
+                                      transaction.Version, transaction.LockTime.Value,
+                                      transaction.Inputs[inputIndex].Sequence.Value,
                                       (hashType, keyVersion) => P2mrSignatureHash.Compute(
                                           transaction, inputIndex, spentOutputs, hashType, leafHash, keyVersion, annex));
         return execution.Run(script, stack);
@@ -185,10 +197,10 @@ internal sealed class P2mrSpendVerifier
         return false;
     }
 
-    private static bool TryReadNumber(byte[] value, out long number)
+    private static bool TryReadNumber(byte[] value, out long number, int maxLength = MaxScriptNumLen)
     {
         number = 0;
-        if (value.Length > MaxScriptNumLen)
+        if (value.Length > maxLength)
             return false;
         if (value.Length == 0)
             return true;
@@ -230,11 +242,17 @@ internal sealed class P2mrSpendVerifier
         private readonly bool _standard;
         private readonly Func<byte, byte, byte[]?> _sighash;
         private readonly int _maxElementLen;
+        private readonly uint _transactionVersion;
+        private readonly uint _lockTime;
+        private readonly uint _sequence;
         private long _validationWeightLeft;
 
         public Execution(P2mrSpendVerifier verifier, byte leafVersion, bool standard, long validationWeight,
-                         Func<byte, byte, byte[]?> sighash)
+                         uint transactionVersion, uint lockTime, uint sequence, Func<byte, byte, byte[]?> sighash)
         {
+            _transactionVersion = transactionVersion;
+            _lockTime = lockTime;
+            _sequence = sequence;
             _verifier = verifier;
             _leafVersion = leafVersion;
             _standard = standard;
@@ -315,6 +333,15 @@ internal sealed class P2mrSpendVerifier
                         return P2mrSpendError.InvalidStackOperation;
                     stack.Add(stack[^1]);
                     return P2mrSpendError.None;
+                case OpSize:
+                    if (stack.Count < 1)
+                        return P2mrSpendError.InvalidStackOperation;
+                    stack.Add(WriteNumber(stack[^1].Length));
+                    return P2mrSpendError.None;
+                case OpCheckLockTimeVerify:
+                    return CheckLockTime(stack);
+                case OpCheckSequenceVerify:
+                    return CheckSequence(stack);
                 case OpEqual or OpEqualVerify:
                     return Equal(opcode, stack);
                 case OpNot:
@@ -335,6 +362,43 @@ internal sealed class P2mrSpendVerifier
                 default:
                     return P2mrSpendError.UnsupportedOpcode;
             }
+        }
+
+        /// <summary>BIP 65: the operand stays on the stack.</summary>
+        private P2mrSpendError CheckLockTime(List<byte[]> stack)
+        {
+            if (stack.Count < 1)
+                return P2mrSpendError.InvalidStackOperation;
+            if (!TryReadNumber(stack[^1], out var lockTime, MaxLockTimeNumLen))
+                return P2mrSpendError.ScriptNumber;
+            if (lockTime < 0)
+                return P2mrSpendError.NegativeLockTime;
+
+            var sameKind = (_lockTime < LockTimeThreshold) == (lockTime < LockTimeThreshold);
+            return sameKind && lockTime <= _lockTime && _sequence != SequenceFinal
+                       ? P2mrSpendError.None
+                       : P2mrSpendError.UnsatisfiedLockTime;
+        }
+
+        /// <summary>BIP 112: the operand stays on the stack.</summary>
+        private P2mrSpendError CheckSequence(List<byte[]> stack)
+        {
+            if (stack.Count < 1)
+                return P2mrSpendError.InvalidStackOperation;
+            if (!TryReadNumber(stack[^1], out var sequence, MaxLockTimeNumLen))
+                return P2mrSpendError.ScriptNumber;
+            if (sequence < 0)
+                return P2mrSpendError.NegativeLockTime;
+            if ((sequence & SequenceDisableFlag) != 0)
+                return P2mrSpendError.None;
+            if (_transactionVersion < 2 || (_sequence & SequenceDisableFlag) != 0)
+                return P2mrSpendError.UnsatisfiedLockTime;
+
+            const uint mask = SequenceTypeFlag | SequenceMask;
+            var wanted = (uint)sequence & mask;
+            var actual = _sequence & mask;
+            var sameKind = (wanted < SequenceTypeFlag) == (actual < SequenceTypeFlag);
+            return sameKind && wanted <= actual ? P2mrSpendError.None : P2mrSpendError.UnsatisfiedLockTime;
         }
 
         private static P2mrSpendError Equal(byte opcode, List<byte[]> stack)
