@@ -8,8 +8,8 @@
   <ItemGroup>
     <PackageReference Include="MessagePack" Version="3.1.10"/>
     <PackageReference Include="MessagePack.Annotations" Version="3.1.10"/>
-    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.12"/>
-    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.12"/>
+    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.16"/>
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.16"/>
   </ItemGroup>
 
 </Project>

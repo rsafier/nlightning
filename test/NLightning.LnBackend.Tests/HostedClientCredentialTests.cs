@@ -29,9 +29,20 @@ public sealed class HostedClientCredentialTests
         await a.GetInfoAsync(firstClient);
         await b.GetInfoAsync(secondClient);
         var denied = await Assert.ThrowsAsync<RpcException>(() => a.GetInfoAsync(secondClient));
-        Assert.Equal(StatusCode.Unavailable, denied.StatusCode);
+        AssertRefusedAtTls(denied);
         denied = await Assert.ThrowsAsync<RpcException>(() => b.GetInfoAsync(firstClient));
-        Assert.Equal(StatusCode.Unavailable, denied.StatusCode);
+        AssertRefusedAtTls(denied);
+    }
+
+    // The server refuses the client: the client sees a dropped connection (Unavailable) or, where the refusal arrives
+    // inside the handshake (.NET 11 on macOS), a failed TLS handshake, which Grpc.Net.Client reports as Internal
+    private static void AssertRefusedAtTls(RpcException refused)
+    {
+        var handshakeFailed = false;
+        for (var e = refused.Status.DebugException; e is not null; e = e.InnerException)
+            handshakeFailed |= e is System.Security.Authentication.AuthenticationException;
+        Assert.True(refused.StatusCode == StatusCode.Unavailable
+                 || (refused.StatusCode == StatusCode.Internal && handshakeFailed), refused.ToString());
     }
 
     private static X509Certificate2 Authority(string name)

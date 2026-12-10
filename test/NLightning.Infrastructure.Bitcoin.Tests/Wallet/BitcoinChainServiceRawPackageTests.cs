@@ -29,7 +29,8 @@ public class BitcoinChainServiceRawPackageTests
         Assert.Equal(2, parameters.Count);
         Assert.Equal([s_parent.ToHex(), s_child.ToHex()],
                      Assert.IsType<JArray>(parameters[0]).Select(t => t.Value<string>()));
-        Assert.Equal(0.0001m, parameters[1].Value<decimal>());
+        // The JSON number is read as a double; .NET 11 converts a double to decimal exactly (NL-1087)
+        Assert.Equal(0.0001m, BitcoinChainService.ReadDecimal(parameters[1]));
         Assert.Single(Assert.IsType<JArray>(ToJson(without)["params"]));
     }
 

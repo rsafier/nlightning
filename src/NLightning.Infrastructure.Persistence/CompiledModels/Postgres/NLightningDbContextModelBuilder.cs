@@ -207,7 +207,7 @@ namespace NLightning.Infrastructure.Persistence.CompiledModels.Postgres
             TrampolineRelayPartEntityEntityType.CreateAnnotations(trampolineRelayPartEntity);
 
             AddAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn);
-            AddAnnotation("ProductVersion", "10.0.12");
+            AddAnnotation("ProductVersion", "10.0.16");
             AddAnnotation("Relational:MaxIdentifierLength", 63);
             AddRuntimeAnnotation("Relational:RelationalModelFactory", () => CreateRelationalModel());
         }
