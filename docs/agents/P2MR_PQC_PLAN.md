@@ -743,6 +743,7 @@ Nothing of `.p2mr-probe/` was copied. The directory is kept and marked `RETIRED`
 | Two outputs on one address | `3d37e4f824cb5d76caaaffa83a404ff27c30509e51dd6ff2eeec644b681984a6`, `aad515e9fb71863e285ba8028ad829e21d4f7fe3af1fa7c3596dd4d7cc6d4006` | 765 | 300,000 and 200,000 sat to receive 23 |
 | ECC-leaf spend | `34fc0a3bb9cac0fd3da1a82c549b93fc635317c49bd94a2672a18f37b3996320` | 765 | one output of receive 23 through the ECC leaf (197-byte signature); the address flagged, the 200,000 sat sibling reported exposed |
 | Sweep of the sibling | `5a81429af0796eb5bcb2e1e41214819964d8fe0f20c6e53ffc3294e1917b5c3e` | 765 | the exposed output through the SHRINCS leaf to the new address change 25; nothing exposed afterwards |
+| Funding | `17be2b194ce512721c8b13c32f76fa4a01ecf800272eb7129834a1882130f11f` | 782 | one faucet claim of 97,100,000 sat to the fresh address receive 25 (proof of work solved at low priority); the wallet then holds 100,069,506 sat in 4 outputs, the target of about 1 BTC, so no further claim was made |
 
 Also checked live: a second process on the wallet directory is refused while the first holds it.
 
