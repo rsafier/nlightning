@@ -11575,7 +11575,7 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Fix sketch:** a preset like Mutinynet's gated on `Features:AllowExperimentalFeatures`; route address parsing through one helper that tries `P2mrAddress` on experimental networks.
 
 ### NL-1440 py-pqln: the protocol, scripts, transactions and key handling of an independent SHRINCS channel prototype, recorded
-- **Status:** fixed (this commit)
+- **Status:** fixed (f01ce4a8)
 - **Severity:** low
 - **Kind:** gap
 - **Location:** `docs/agents/P2MR_PQC_PLAN.md` §9
@@ -11591,11 +11591,11 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Fix sketch:** done; gaps in NL-1443.
 
 ### NL-1442 Interop harness and scenarios against a real py-pqln node on a P2MR regtest
-- **Status:** fixed (d9283f4d, script and vectors in this commit)
+- **Status:** fixed (d9283f4d, f01ce4a8)
 - **Severity:** low
 - **Kind:** test
 - **Location:** `test/NLightning.Pqln.Tests/Interop/`, `scripts/run-pqln-interop.sh`
-- **Evidence:** Eleven Explicit tests (`Category=Pqln`), green three runs in a row in about two minutes: we open / py opens with payments both ways and cooperative closes (SHRINCS leaf from either side, P-521 leaf); force close by each side with both sweeps; py's revoked commitment and our penalty, and ours and py's penalty; a held HTLC through our HTLC-success, through py's HTLC-success that we pre-signed, through our preimage claim on py's commitment, and our HTLC-timeout with py stopped. Txids in the plan §9.8. The script fetches py-pqln and the fork at pinned commits and builds bitcoind natively once; no Docker, no cluster.
+- **Evidence:** Eleven Explicit tests (`Category=Pqln`), green four runs in a row in about two minutes: we open / py opens with payments both ways and cooperative closes (SHRINCS leaf from either side, P-521 leaf); force close by each side with both sweeps; py's revoked commitment and our penalty, and ours and py's penalty; a held HTLC through our HTLC-success, through py's HTLC-success that we pre-signed, through our preimage claim on py's commitment, and our HTLC-timeout with py stopped. Txids in the plan §9.8. The script fetches py-pqln and the fork at pinned commits and builds bitcoind natively once; no Docker, no cluster.
 - **Fix sketch:** done. Not covered: py-pqln's HTLC-timeout against us, P2MR-funded opens, SHRINCSNET itself.
 
 ### NL-1443 The py-pqln compatible peer has the prototype's gaps: no reestablish, no P2MR-funded open, no second-stage penalty

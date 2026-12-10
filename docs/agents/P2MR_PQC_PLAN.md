@@ -483,8 +483,8 @@ library's P2MR verifier before broadcasting it, dials localhost only and refuses
 ### 9.8 Interop results (P2MR regtest, 2026-12-09)
 
 `scripts/run-pqln-interop.sh`: a native build of the fork's bitcoind (`d8b78453`), a real py-pqln node (`d5737a3`)
-as a subprocess, our peer in the test process. Eleven scenarios, all green in three consecutive runs (about 2
-minutes each). Txids of the last run (regtest, so they exist only in that run's chain):
+as a subprocess, our peer in the test process. Eleven scenarios, all green in four runs in a row (about 2
+minutes each). Txids of the third run (regtest, so they exist only in that run's chain):
 
 | Scenario | Result |
 |---|---|
