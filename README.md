@@ -66,12 +66,12 @@ and testing purposes.
 Before you begin, ensure you have the following installed on your system:
 
 - [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (10.0.100 or later), and optionally the
-  [.NET 11.0 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) (release candidates are accepted until 11.0 is GA)
+  [.NET 11.0 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) (11.0.101 or later; prerelease SDKs are not used)
 - Git (for cloning the repository)
 
 The projects target .NET 10.0 (LTS), and also .NET 11.0 when they are built with SDK 11 or newer, so SDK 10 alone is
 enough. `global.json` requires SDK 10.0.100 or later and rolls forward to the newest installed SDK
-(`rollForward: latestMajor`, prereleases allowed while .NET 11 is in RC). With SDK 11 installed, build, test or run a
+(`rollForward: latestMajor`, GA releases only: `allowPrerelease` is false). With SDK 11 installed, build, test or run a
 single framework with `-f net10.0` / `-f net11.0` (or `-p:NltgTargetNet11=false` for net10.0 only); the net10.0 build
 needs the .NET 10 runtime and the net11.0 build the .NET 11 runtime.
 

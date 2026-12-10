@@ -111,8 +111,10 @@ public static class ProvisionedSecretsReader
             if (!certificate.HasPrivateKey)
                 throw new InvalidDataException($"secrets.{name}.key is not the certificate's private key.");
         }
-        catch (CryptographicException)
+        catch (Exception e) when (e is CryptographicException or ArgumentException)
         {
+            // A key of the certificate's algorithm that is not its key is an ArgumentException from CopyWithPrivateKey
+            // on the .NET 10.0.16 and 11.0.1 runtimes, not a CryptographicException (NL-1414)
             throw new InvalidDataException($"secrets.{name}.key does not match secrets.{name}.certificate, or its "
                                          + "algorithm is not supported.");
         }
