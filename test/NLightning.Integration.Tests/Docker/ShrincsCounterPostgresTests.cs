@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 
 namespace NLightning.Integration.Tests.Docker;
@@ -62,10 +63,60 @@ public class ShrincsCounterPostgresTests : IAsyncLifetime
         GC.SuppressFinalize(this);
     }
 
-    private NLightningDbContext CreateContext()
+    [Fact]
+    public async Task Given_ASessionWithAsynchronousCommit_When_TheStateIsWritten_Then_TheTransactionCommitsSynchronously()
+    {
+        // Arrange (review P2): every session of this process defaults to synchronous_commit = off, which would
+        // let a claim return before its WAL record is flushed
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var connectionString = new NpgsqlConnectionStringBuilder(_fixture.ConnectionStringFor(_database))
+        {
+            Options = "-c synchronous_commit=off"
+        }.ToString();
+        var seen = new List<string>();
+        var fence = new NLightning.Tests.Utils.Mocks.FakeNodeWriteFence
+        {
+            OnSave = (connection, transaction) =>
+            {
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = "SHOW synchronous_commit";
+                seen.Add((string)command.ExecuteScalar()!);
+            }
+        };
+        var proof = new ShrincsCounterStoreProof(() => CreateContext(connectionString));
+        await using var process = proof.BuildProcess(fence);
+        var store = process.GetRequiredService<Domain.Crypto.Interfaces.IShrincsCounterStore>();
+        var guard = process.GetRequiredService<Domain.Crypto.Interfaces.IShrincsRestoreGuard>();
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(48);
+        var imported = System.Security.Cryptography.RandomNumberGenerator.GetBytes(48);
+        string sessionDefault;
+        await using (var context = CreateContext(connectionString))
+        {
+            await context.Database.OpenConnectionAsync(cancellationToken);
+            await using var command = context.Database.GetDbConnection().CreateCommand();
+            command.CommandText = "SHOW synchronous_commit";
+            sessionDefault = (string)(await command.ExecuteScalarAsync(cancellationToken))!;
+        }
+
+        // Act: a registration, a new claim, the same claim again, an import and a mark of everything
+        await store.RegisterKeyAsync(key, cancellationToken);
+        await store.ClaimAsync(key, 16, new byte[32], cancellationToken);
+        await store.ClaimAsync(key, 16, new byte[32], cancellationToken);
+        await guard.ImportStatelessOnlyAsync(imported, "import: test", cancellationToken);
+        await guard.MarkAllStatelessOnlyAsync("restore: test", cancellationToken);
+
+        // Assert: each of the five transactions was checked by the fence with synchronous_commit on
+        Assert.Equal("off", sessionDefault);
+        Assert.Equal(["on", "on", "on", "on", "on"], seen);
+    }
+
+    private NLightningDbContext CreateContext() => CreateContext(_fixture.ConnectionStringFor(_database));
+
+    private static NLightningDbContext CreateContext(string connectionString)
     {
         var options = new DbContextOptionsBuilder<NLightningDbContext>()
-                     .UseNpgsql(_fixture.ConnectionStringFor(_database),
+                     .UseNpgsql(connectionString,
                                 x => x.MigrationsAssembly("NLightning.Infrastructure.Persistence.Postgres"))
                      .UseSnakeCaseNamingConvention()
                      .Options;
@@ -111,6 +162,30 @@ public class ShrincsCounterPostgresTests : IAsyncLifetime
     [Fact]
     public Task Given_ARestoreMarkThatFails_When_Claimed_Then_TheProcessHandsOutNothing() =>
         _proof.ARestoreMarkThatCannotBeWrittenStopsStatefulSigningAsync();
+
+    [Fact]
+    public Task Given_ADataLossMarkThatFailed_When_TheNodeRestarts_Then_TheKeysAreMarkedBeforeAnyCounter() =>
+        _proof.ADataLossMarkThatFailedIsWrittenAfterARestartAsync();
+
+    [Fact]
+    public Task Given_ADataLossChannel_When_ItIsClosed_Then_NewKeysKeepTheirCounters() =>
+        _proof.AClosedDataLossChannelNoLongerMarksNewKeysAsync();
+
+    [Fact]
+    public Task Given_ACallersTransactionOrStagedChanges_When_TheStateIsWritten_Then_ItIsRefused() =>
+        _proof.AWriteInsideACallersTransactionOrUnitOfWorkIsRefusedAsync();
+
+    [Fact]
+    public Task Given_NoStatefulKey_When_ARestoreMarksEverything_Then_NothingIsWrittenEvenWhenFenced() =>
+        _proof.ADatabaseWithoutStatefulKeysIsNotWrittenByARestoreMarkAsync();
+
+    [Fact]
+    public Task Given_ClaimsRunningInTwoProcesses_When_ARestoreMarksEverything_Then_NoCounterIsCommittedAfterIt() =>
+        _proof.ARestoreMarkRacingClaimsStopsThemAllAsync();
+
+    [Fact]
+    public Task Given_ConcurrentRegistrationsOfOneKey_When_TheyRace_Then_ItIsRegisteredOnce() =>
+        _proof.ConcurrentRegistrationsOfOneKeyRegisterItOnceAsync();
 
     [Fact]
     public Task Given_TheShrincsService_When_ItSignsThroughTheDatabase_Then_CountersAndSignaturesAreRight() =>

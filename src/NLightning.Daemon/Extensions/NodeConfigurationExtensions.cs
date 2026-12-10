@@ -603,6 +603,9 @@ public static class NodeConfigurationExtensions
                    "ExpiredInvoicePruneBatchSize": {{OF_PRUNE_BATCH}},
                    "ExpiredInvoicePruneGrace": "{{OF_PRUNE_GRACE}}"
                  },
+                 "Shrincs": {
+                   "CounterStore": "None"
+                 },
                  "Accounting": {
                    "Enabled": true,
                    "SealInterval": "{{AC_SEAL_INTERVAL}}",

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace NLightning.Infrastructure.Repositories.Database.Crypto;
 
+using Domain.Channels.Enums;
 using Domain.Crypto.Interfaces;
 using Domain.Crypto.Models;
 using Domain.Exceptions;
@@ -32,7 +33,18 @@ using Persistence.EntityConfiguration.Crypto;
 /// claimed counter is <c>NextCounter - 1</c>), which refuses a row whose counter was lowered or whose claims were
 /// removed.
 /// </para>
-/// <para>Use it from a scope that stages nothing else (<see cref="ShrincsCounterDbStore"/> opens one per call).</para>
+/// <para>
+/// <b>Only on a context of its own.</b> Every write refuses (<see cref="ShrincsStateException"/>) when the context
+/// already has an open transaction or staged changes: inside a caller's transaction the claim would not be
+/// committed when the call returns (a rollback after the signature would hand the counter out again), and the
+/// claim's save would flush the caller's changes. <see cref="ShrincsCounterDbStore"/> opens a scope per call.
+/// </para>
+/// <para>
+/// <b>Durable when it returns.</b> On Postgres every write transaction runs <c>SET LOCAL synchronous_commit = on</c>,
+/// whatever the session or the server default is, so the commit waits for the WAL flush (and for a synchronous
+/// standby when one is configured). SQLite connections run <c>synchronous=FULL</c>. On SQL Server the database must
+/// not use delayed durability (<c>DELAYED_DURABILITY = FORCED</c> would return before the log is flushed).
+/// </para>
 /// </remarks>
 public class ShrincsCounterDbRepository : IShrincsCounterDbRepository
 {
@@ -52,8 +64,10 @@ public class ShrincsCounterDbRepository : IShrincsCounterDbRepository
     public Task RegisterAsync(ReadOnlyMemory<byte> publicKey, CancellationToken cancellationToken = default)
     {
         var key = CheckedKey(publicKey);
+        RequireOwnContext();
         return FencedWrite.RunAsync(_context, _writeFence, async () =>
         {
+            await RequireDurableCommitAsync(cancellationToken);
             if (await _context.ShrincsCounters.AsNoTracking().AnyAsync(e => e.PublicKey == key, cancellationToken))
                 throw new ShrincsStateException("The SHRINCS key already has counter state: it is not a new key");
 
@@ -71,8 +85,11 @@ public class ShrincsCounterDbRepository : IShrincsCounterDbRepository
             throw new ArgumentException("A SHRINCS claim digest is 32 bytes", nameof(messageDigest));
 
         var digest = messageDigest.ToArray();
+        RequireOwnContext();
         return FencedWrite.RunAsync(_context, _writeFence, async () =>
         {
+            await RequireDurableCommitAsync(cancellationToken);
+
             // The write lock of the row first: from here to the commit no other claim of this key runs
             var locked = await _context.ShrincsCounters
                                        .Where(e => e.PublicKey == key)
@@ -129,8 +146,10 @@ public class ShrincsCounterDbRepository : IShrincsCounterDbRepository
     {
         var key = CheckedKey(publicKey);
         var stored = Reason(reason);
+        RequireOwnContext();
         return FencedWrite.RunAsync(_context, _writeFence, async () =>
         {
+            await RequireDurableCommitAsync(cancellationToken);
             if (await MarkAsync(key, stored, cancellationToken))
                 return;
 
@@ -157,13 +176,53 @@ public class ShrincsCounterDbRepository : IShrincsCounterDbRepository
     public Task<int> MarkAllStatelessOnlyAsync(string reason, CancellationToken cancellationToken = default)
     {
         var stored = Reason(reason);
-        return FencedWrite.RunAsync(_context, _writeFence,
-                                    () => _context.ShrincsCounters
-                                                  .Where(e => !e.StatelessOnly)
-                                                  .ExecuteUpdateAsync(s => s.SetProperty(e => e.StatelessOnly, true)
-                                                                            .SetProperty(e => e.StatelessOnlyReason,
-                                                                                         stored), cancellationToken),
-                                    cancellationToken: cancellationToken);
+        RequireOwnContext();
+        return FencedWrite.RunAsync(_context, _writeFence, async () =>
+        {
+            await RequireDurableCommitAsync(cancellationToken);
+            return await _context.ShrincsCounters
+                                 .Where(e => !e.StatelessOnly)
+                                 .ExecuteUpdateAsync(s => s.SetProperty(e => e.StatelessOnly, true)
+                                                           .SetProperty(e => e.StatelessOnlyReason, stored),
+                                                     cancellationToken);
+        }, transactional: true, cancellationToken: cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<int> CountStatefulKeysAsync(CancellationToken cancellationToken = default) =>
+        _context.ShrincsCounters.AsNoTracking().CountAsync(e => !e.StatelessOnly, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<bool> HasUnresolvedDataLossAsync(CancellationToken cancellationToken = default)
+    {
+        const byte closed = (byte)ChannelState.Closed;
+        return _context.Channels.AsNoTracking()
+                       .AnyAsync(c => c.DataLossDetected && c.State < closed, cancellationToken);
+    }
+
+    /// <summary>
+    /// Refuses a write on a context that is in a caller's transaction or holds staged changes: the write would not
+    /// be committed when the call returns, and its save would flush what the caller staged.
+    /// </summary>
+    private void RequireOwnContext()
+    {
+        if (_context.Database.CurrentTransaction is not null)
+            throw new ShrincsStateException(
+                "The SHRINCS counter state is never written inside another transaction: a claim must be committed "
+              + "before its signature exists");
+        if (_context.ChangeTracker.HasChanges())
+            throw new ShrincsStateException(
+                "The SHRINCS counter state is never written through a unit of work with staged changes");
+    }
+
+    /// <summary>
+    /// Makes the commit of the current transaction wait for durable storage on Postgres, whatever
+    /// <c>synchronous_commit</c> the session or the server default to.
+    /// </summary>
+    private async Task RequireDurableCommitAsync(CancellationToken cancellationToken)
+    {
+        if (_context.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true)
+            await _context.Database.ExecuteSqlRawAsync("SET LOCAL synchronous_commit = on", cancellationToken);
     }
 
     /// <summary>Marks an existing row; true when the key has a row (marked now or before).</summary>

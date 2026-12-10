@@ -25,6 +25,22 @@ public sealed class ShrincsOptions
     /// </summary>
     public ShrincsCounterStoreKind CounterStore { get; set; } = ShrincsCounterStoreKind.None;
 
+    /// <summary>
+    /// What is wrong with the section: an unknown store, or the database store without the experimental feature
+    /// gate (it would silently refuse every signature).
+    /// </summary>
+    public IReadOnlyList<string> GetValidationErrors(FeatureOptions features)
+    {
+        var errors = new List<string>();
+        if (CounterStore is not (ShrincsCounterStoreKind.None or ShrincsCounterStoreKind.Database))
+            errors.Add($"{SectionName}:{nameof(CounterStore)} must be None or Database");
+        else if (CounterStore == ShrincsCounterStoreKind.Database && !features.AllowExperimentalFeatures)
+            errors.Add($"{SectionName}:{nameof(CounterStore)}=Database is experimental: set "
+                     + $"Features:{nameof(FeatureOptions.AllowExperimentalFeatures)}=true as well, or remove it");
+
+        return errors;
+    }
+
     /// <summary>Whether the database store may hand out counters under these options.</summary>
     public bool IsDatabaseStoreEnabled(FeatureOptions features) =>
         CounterStore == ShrincsCounterStoreKind.Database && features.AllowExperimentalFeatures;

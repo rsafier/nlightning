@@ -16,7 +16,10 @@ namespace NLightning.Domain.Node.Fencing;
 /// the node (a message, a broadcast, a signature or a released secret), and a later instance reads it. The host must
 /// make the database commit durably, with synchronous commit on a single primary or a synchronous replication quorum;
 /// a commit acknowledged before it is durable (asynchronous commit, an asynchronous replica promoted after a failover)
-/// can lose a write whose effect already left, and no fence can make up for it (NL-1378).</para>
+/// can lose a write whose effect already left, and no fence can make up for it (NL-1378). For the one-time counters of
+/// SHRINCS keys (NL-1438, experimental) such a lost write is a key used twice: their store sets
+/// <c>synchronous_commit = on</c> in its own Postgres transactions, but only synchronous replication, or never
+/// promoting a replica, covers a failover.</para>
 /// <para>The node's pooled Postgres connections are not reset when they return to the pool (<c>No Reset On Close</c>,
 /// NL-1404): a fence may take transaction-scoped locks (released by the commit or the rollback) but must not leave a
 /// session <c>SET</c>/<c>SET ROLE</c>, a temporary table or a session advisory lock on a connection it is given.

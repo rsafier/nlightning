@@ -25,16 +25,17 @@ public static class ShrincsRestoreReasons
 
     /// <summary>
     /// Marks every key, for a caller that cannot stop what it is doing: a failure is logged, and the store itself
-    /// refuses every stateful signature until a later mark is committed.
+    /// refuses every stateful signature until a later mark is committed. The guard is resolved inside the same
+    /// guard against failures, so a container that cannot build it never breaks the caller either.
     /// </summary>
-    public static async Task MarkAllAsync(IShrincsRestoreGuard? guard, string reason, ILogger logger,
+    public static async Task MarkAllAsync(Func<IShrincsRestoreGuard?> resolveGuard, string reason, ILogger logger,
                                           CancellationToken cancellationToken = default)
     {
-        if (guard is null)
-            return;
-
         try
         {
+            if (resolveGuard() is not { } guard)
+                return;
+
             var marked = await guard.MarkAllStatelessOnlyAsync(reason, cancellationToken);
             if (marked > 0)
                 logger.LogWarning("{Count} SHRINCS key(s) are stateless-only from now on ({Reason}): their one-time "

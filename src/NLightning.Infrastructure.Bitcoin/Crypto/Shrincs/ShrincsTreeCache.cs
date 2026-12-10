@@ -30,7 +30,7 @@ internal sealed class ShrincsTreeCache
 
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
     private readonly Lock _lock = new();
-    private readonly Lock _buildLock = new();
+    private readonly Dictionary<string, BuildGate> _buildGates = new(StringComparer.Ordinal);
     private readonly long _maxBytes;
     private readonly int _subtreeHeight;
     private readonly int _maxSubtrees;
@@ -144,25 +144,35 @@ internal sealed class ShrincsTreeCache
     public bool TryWriteAuthPath(ShrincsHasher hasher, ReadOnlySpan<byte> secretKey, ShrincsStructure structure,
                                  ulong counter, Span<byte> auth)
     {
-        if (structure.Capacity is not { } capacity || counter >= capacity)
+        // A budget of nothing keeps nothing: building the whole tree for one path would cost more than the path
+        if (_maxBytes == 0 || structure.Capacity is not { } capacity || counter >= capacity)
             return false;
 
         var id = KeyId(secretKey);
         var tree = Lookup(id)?.Stateful;
         if (tree is null)
         {
-            lock (_buildLock)
+            // One build per key at a time; other keys build beside it
+            var gate = EnterBuild(id);
+            try
             {
-                tree = Lookup(id)?.Stateful;
-                if (tree is null)
+                lock (gate)
                 {
-                    tree = Shrincs.BuildStatefulTree(hasher, Shrincs.SkSeed(secretKey), structure, this);
-                    Interlocked.Increment(ref _builds);
-                    if (!tree.Root.SequenceEqual(Shrincs.SfRoot(secretKey)))
-                        return false;
+                    tree = Lookup(id)?.Stateful;
+                    if (tree is null)
+                    {
+                        tree = Shrincs.BuildStatefulTree(hasher, Shrincs.SkSeed(secretKey), structure, this);
+                        Interlocked.Increment(ref _builds);
+                        if (!tree.Root.SequenceEqual(Shrincs.SfRoot(secretKey)))
+                            return false;
 
-                    Store(secretKey, tree, null);
+                        Store(secretKey, tree, null);
+                    }
                 }
+            }
+            finally
+            {
+                LeaveBuild(id, gate);
             }
         }
 
@@ -210,25 +220,63 @@ internal sealed class ShrincsTreeCache
     /// </summary>
     public byte[][]? GetStatelessTop(ShrincsHasher hasher, ReadOnlySpan<byte> secretKey)
     {
+        if (_maxBytes == 0)
+            return null;
+
         var id = KeyId(secretKey);
         var top = Lookup(id)?.StatelessTop;
         if (top is not null)
             return top;
 
-        lock (_buildLock)
+        var gate = EnterBuild(id);
+        try
         {
-            top = Lookup(id)?.StatelessTop;
-            if (top is not null)
+            lock (gate)
+            {
+                top = Lookup(id)?.StatelessTop;
+                if (top is not null)
+                    return top;
+
+                top = Shrincs.BuildStatelessTop(hasher, Shrincs.SkSeed(secretKey), Parallelism);
+                Interlocked.Increment(ref _builds);
+                if (!top[^1].AsSpan().SequenceEqual(Shrincs.SlRoot(secretKey)))
+                    return null;
+
+                Store(secretKey, null, top);
                 return top;
-
-            top = Shrincs.BuildStatelessTop(hasher, Shrincs.SkSeed(secretKey), Parallelism);
-            Interlocked.Increment(ref _builds);
-            if (!top[^1].AsSpan().SequenceEqual(Shrincs.SlRoot(secretKey)))
-                return null;
-
-            Store(secretKey, null, top);
-            return top;
+            }
         }
+        finally
+        {
+            LeaveBuild(id, gate);
+        }
+    }
+
+    /// <summary>The build lock of one key, kept only while someone builds or waits to build that key.</summary>
+    internal object EnterBuild(string id)
+    {
+        lock (_lock)
+        {
+            if (!_buildGates.TryGetValue(id, out var gate))
+                _buildGates[id] = gate = new BuildGate();
+            gate.Users++;
+            return gate;
+        }
+    }
+
+    internal void LeaveBuild(string id, object entered)
+    {
+        var gate = (BuildGate)entered;
+        lock (_lock)
+        {
+            if (--gate.Users == 0)
+                _buildGates.Remove(id);
+        }
+    }
+
+    private sealed class BuildGate
+    {
+        public int Users;
     }
 
     private Entry? Lookup(string id)
@@ -261,7 +309,7 @@ internal sealed class ShrincsTreeCache
     }
 
     /// <summary>The whole secret key's public half and structure name its trees.</summary>
-    private static string KeyId(ReadOnlySpan<byte> secretKey) =>
+    internal static string KeyId(ReadOnlySpan<byte> secretKey) =>
         Convert.ToHexString(Shrincs.PublicKeyFromSecretKey(secretKey))
       + Convert.ToHexString(secretKey.Slice(Shrincs.StructureOffsetInSecretKey, 2));
 

@@ -72,7 +72,7 @@ public sealed class BackupFileKeyIndexGuard
             return null;
 
         // The database is older than the backup file: its SHRINCS counters are not trusted either (NL-1438)
-        await ShrincsRestoreReasons.MarkAllAsync(_shrincsRestoreGuard, ShrincsRestoreReasons.BackupFileAhead, _logger,
+        await ShrincsRestoreReasons.MarkAllAsync(() => _shrincsRestoreGuard, ShrincsRestoreReasons.BackupFileAhead, _logger,
                                                  cancellationToken);
 
         var highest = missing.Max(c => c.KeyIndex);

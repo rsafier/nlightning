@@ -17,7 +17,8 @@ public sealed class ShrincsTreeCacheOptions
 
     /// <summary>
     /// The budget for cached nodes of all keys together, in bytes. The least recently used keys are dropped when it
-    /// is exceeded; a key that alone exceeds it is not kept.
+    /// is exceeded; a key that alone exceeds it is not kept. With 0 nothing is kept and a signature computes its
+    /// path from the seed as without a cache (key generation and the stateless path still build in parallel).
     /// </summary>
     public long MaxBytes { get; set; } = DefaultMaxBytes;
 

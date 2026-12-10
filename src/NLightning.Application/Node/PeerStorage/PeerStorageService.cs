@@ -501,7 +501,7 @@ public sealed partial class PeerStorageService : IPeerStorageService, IDisposabl
 
                 // The database is older than what the peer holds: its SHRINCS counters are not trusted (NL-1438)
                 await Channels.Backup.ShrincsRestoreReasons.MarkAllAsync(
-                    _shrincsRestoreGuard, Channels.Backup.ShrincsRestoreReasons.PeerStorageAhead, _logger);
+                    () => _shrincsRestoreGuard, Channels.Backup.ShrincsRestoreReasons.PeerStorageAhead, _logger);
             }
 
             var receivedAt = _timeProvider.GetUtcNow();

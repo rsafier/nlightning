@@ -376,6 +376,221 @@ internal sealed class ShrincsCounterStoreProof(Func<NLightningDbContext> createC
         Assert.Contains("stateless-only", marked.Message);
     }
 
+    /// <summary>Stores a channel carrying the data-loss flag, as a proven data loss or a restore leaves one.</summary>
+    private async Task<Domain.Channels.ValueObjects.ChannelId> AddDataLossChannelAsync(IServiceProvider process)
+    {
+        var channel = SqliteDbTestContext.CreateChannel(true, state: Domain.Channels.Enums.ChannelState.Failed);
+        channel.MarkDataLossDetected();
+        using var scope = process.CreateScope();
+        var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+        await unitOfWork.ChannelDbRepository.AddAsync(channel);
+        await unitOfWork.SaveChangesAsync();
+        return channel.ChannelId;
+    }
+
+    public async Task ADataLossMarkThatFailedIsWrittenAfterARestartAsync()
+    {
+        // Arrange (review C1): data loss is proven while the mark cannot be written; the channel's flag is saved
+        var fence = new FakeNodeWriteFence();
+        byte[] publicKey;
+        await using (var process = BuildProcess(fence))
+        {
+            (_, publicKey) = NewKey(process);
+            await Store(process).RegisterKeyAsync(publicKey, Ct);
+            Assert.Equal(0UL, await Store(process).ClaimAsync(publicKey, 16, Digest(0), Ct));
+            fence.Refuse = true;
+            await Assert.ThrowsAsync<NodeFencedException>(
+                () => Guard(process).MarkAllStatelessOnlyAsync("restore: test", Ct));
+            fence.Refuse = false;
+            await AddDataLossChannelAsync(process);
+
+            // This process stays closed; the database still shows the key as stateful
+            await Assert.ThrowsAsync<ShrincsStateException>(() => Store(process).ClaimAsync(publicKey, 16, Digest(1), Ct));
+            Assert.False((await Guard(process).GetStateAsync(publicKey, Ct))!.StatelessOnly);
+        }
+
+        // Act: the restarted process asks for a counter
+        await using var restarted = BuildProcess();
+        var refusal = await Assert.ThrowsAsync<ShrincsStateException>(
+                          () => Store(restarted).ClaimAsync(publicKey, 16, Digest(1), Ct));
+
+        // Assert: the saved flag was found before anything was handed out, and the keys are marked now
+        Assert.Contains("stateless-only", refusal.Message);
+        Assert.Equal(new ShrincsCounterState(1, true, ShrincsCounterDbStore.UnresolvedDataLossReason),
+                     await Guard(restarted).GetStateAsync(publicKey, Ct));
+        await Assert.ThrowsAsync<ShrincsStateException>(() => Store(restarted).RegisterKeyAsync(publicKey, Ct));
+    }
+
+    public async Task AClosedDataLossChannelNoLongerMarksNewKeysAsync()
+    {
+        // Arrange: the evidence is resolved (the channel closed) before a new key exists
+        await using var first = BuildProcess();
+        var channelId = await AddDataLossChannelAsync(first);
+        var (_, early) = NewKey(first);
+
+        // A database without a stateful key has nothing to mark: the key registers and signs in this process
+        await Store(first).RegisterKeyAsync(early, Ct);
+        Assert.Equal(0UL, await Store(first).ClaimAsync(early, 16, Digest(0), Ct));
+
+        // While the channel is unresolved, the next start does not trust any counter of this database
+        await using (var whileOpen = BuildProcess())
+            await Assert.ThrowsAsync<ShrincsStateException>(() => Store(whileOpen).ClaimAsync(early, 16, Digest(1), Ct));
+        Assert.True((await Guard(first).GetStateAsync(early, Ct))!.StatelessOnly);
+
+        byte[] channelBytes = channelId;
+        await using (var context = createContext())
+        {
+            await context.Channels.Where(c => c.ChannelId == channelBytes)
+                         .ExecuteUpdateAsync(s => s.SetProperty(c => c.State,
+                                                                (byte)Domain.Channels.Enums.ChannelState.Closed), Ct);
+        }
+
+        // Act & Assert: once it is closed, a new key keeps its counters across restarts
+        await using var afterClose = BuildProcess();
+        var (_, late) = NewKey(afterClose);
+        await Store(afterClose).RegisterKeyAsync(late, Ct);
+        Assert.Equal(0UL, await Store(afterClose).ClaimAsync(late, 16, Digest(0), Ct));
+        await using var again = BuildProcess();
+        Assert.Equal(1UL, await Store(again).ClaimAsync(late, 16, Digest(1), Ct));
+    }
+
+    public async Task AWriteInsideACallersTransactionOrUnitOfWorkIsRefusedAsync()
+    {
+        // Arrange (review C2): a claim must be committed when it returns, and must not flush a caller's changes
+        await using var process = BuildProcess();
+        var (_, publicKey) = NewKey(process);
+        var (_, other) = NewKey(process);
+        await Store(process).RegisterKeyAsync(publicKey, Ct);
+        Assert.Equal(0UL, await Store(process).ClaimAsync(publicKey, 16, Digest(0), Ct));
+
+        async Task AssertEveryWriteRefusesAsync(NLightningDbContext context)
+        {
+            var repository = new ShrincsCounterDbRepository(context);
+            await Assert.ThrowsAsync<ShrincsStateException>(() => repository.ClaimAsync(publicKey, 16, Digest(1), Ct));
+            await Assert.ThrowsAsync<ShrincsStateException>(() => repository.ClaimAsync(publicKey, 16, Digest(0), Ct));
+            await Assert.ThrowsAsync<ShrincsStateException>(() => repository.RegisterAsync(other, Ct));
+            await Assert.ThrowsAsync<ShrincsStateException>(
+                () => repository.MarkStatelessOnlyAsync(publicKey, "import: test", Ct));
+            await Assert.ThrowsAsync<ShrincsStateException>(
+                () => repository.MarkAllStatelessOnlyAsync("restore: test", Ct));
+        }
+
+        // Act & Assert: inside a caller's transaction
+        await using (var context = createContext())
+        {
+            await using var transaction = await context.Database.BeginTransactionAsync(Ct);
+            await AssertEveryWriteRefusesAsync(context);
+            await transaction.RollbackAsync(Ct);
+        }
+
+        // With staged changes of the caller: nothing of them is saved either
+        await using (var context = createContext())
+        {
+            var staged = await context.ShrincsCounters.SingleAsync(e => e.PublicKey == publicKey, Ct);
+            staged.StatelessOnlyReason = "a caller's unsaved change";
+            await AssertEveryWriteRefusesAsync(context);
+        }
+
+        Assert.Equal(new ShrincsCounterState(1, false, null), await Guard(process).GetStateAsync(publicKey, Ct));
+        Assert.Null(await Guard(process).GetStateAsync(other, Ct));
+    }
+
+    public async Task ADatabaseWithoutStatefulKeysIsNotWrittenByARestoreMarkAsync()
+    {
+        // Arrange (review C4): a fenced process over a database that never used SHRINCS
+        var fence = new FakeNodeWriteFence { Refuse = true };
+        await using var fenced = BuildProcess(fence, experimental: false, kind: ShrincsCounterStoreKind.None);
+
+        // Act & Assert: the mark is a plain read, so a restore is not held up; with a stateful key it fails closed
+        Assert.Equal(0, await Guard(fenced).MarkAllStatelessOnlyAsync("restore: test", Ct));
+        Assert.Equal(0, fence.SaveChecks);
+
+        await using var active = BuildProcess();
+        var (_, publicKey) = NewKey(active);
+        await Store(active).RegisterKeyAsync(publicKey, Ct);
+        await Assert.ThrowsAsync<NodeFencedException>(() => Guard(fenced).MarkAllStatelessOnlyAsync("restore: test", Ct));
+        Assert.Equal(1, await Guard(active).MarkAllStatelessOnlyAsync("restore: test", Ct));
+
+        // Every key marked: again a plain read
+        Assert.Equal(0, await Guard(fenced).MarkAllStatelessOnlyAsync("restore: test", Ct));
+    }
+
+    public async Task ARestoreMarkRacingClaimsStopsThemAllAsync()
+    {
+        // Arrange: two processes claim new counters as fast as they can
+        await using var processA = BuildProcess();
+        await using var processB = BuildProcess();
+        var (_, publicKey) = NewKey(processA);
+        await Store(processA).RegisterKeyAsync(publicKey, Ct);
+        var stores = new[] { Store(processA), Store(processB) };
+        var claimed = new ConcurrentBag<ulong>();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var workers = Enumerable.Range(0, 4).Select(worker => Task.Run(async () =>
+        {
+            for (var i = 0; ; i++)
+            {
+                try
+                {
+                    claimed.Add((await stores[worker % 2].ClaimAsync(publicKey, 1UL << 20,
+                                                                    Digest(100_000 * (worker + 1) + i), Ct))!.Value);
+                }
+                catch (ShrincsStateException)
+                {
+                    return;
+                }
+
+                if (claimed.Count >= 20)
+                    started.TrySetResult();
+            }
+        }, Ct)).ToArray();
+
+        // Act: a restore is detected in process B while the claims run
+        await started.Task.WaitAsync(TimeSpan.FromMinutes(2), Ct);
+        var marked = await Guard(processB).MarkAllStatelessOnlyAsync("restore: test", Ct);
+        var atMark = (await Guard(processB).GetStateAsync(publicKey, Ct))!.NextCounter;
+        await Task.WhenAll(workers).WaitAsync(TimeSpan.FromMinutes(2), Ct);
+
+        // Assert: every worker was stopped, no counter was committed after the mark, and what was handed out before
+        // it is gap-free and never doubled
+        Assert.Equal(1, marked);
+        Assert.Equal(new ShrincsCounterState(atMark, true, "restore: test"),
+                     await Guard(processA).GetStateAsync(publicKey, Ct));
+        Assert.Equal(Enumerable.Range(0, claimed.Count).Select(i => (ulong)i), claimed.Order());
+        Assert.Equal(atMark, (ulong)claimed.Count);
+        foreach (var store in stores)
+            await Assert.ThrowsAsync<ShrincsStateException>(() => store.ClaimAsync(publicKey, 1UL << 20, Digest(1), Ct));
+    }
+
+    public async Task ConcurrentRegistrationsOfOneKeyRegisterItOnceAsync()
+    {
+        // Arrange
+        await using var processA = BuildProcess();
+        await using var processB = BuildProcess();
+        var (_, publicKey) = NewKey(processA);
+        var stores = new[] { Store(processA), Store(processB) };
+
+        // Act: eight registrations of one key at once, from two processes
+        var outcomes = await Task.WhenAll(Enumerable.Range(0, 8).Select(i => Task.Run(async () =>
+        {
+            try
+            {
+                await stores[i % 2].RegisterKeyAsync(publicKey, Ct);
+                return (Exception?)null;
+            }
+            catch (Exception e)
+            {
+                return e;
+            }
+        }, Ct)));
+
+        // Assert: one wins; the others are told the key is not new (the primary key decides when two get that far)
+        Assert.Single(outcomes, outcome => outcome is null);
+        Assert.All(outcomes.Where(outcome => outcome is not null), outcome => Assert.IsType<ShrincsStateException>(outcome));
+        Assert.Equal(new ShrincsCounterState(0, false, null), await Guard(processA).GetStateAsync(publicKey, Ct));
+        Assert.Equal(0UL, await stores[1].ClaimAsync(publicKey, 16, Digest(0), Ct));
+    }
+
     public async Task TheServiceSignsThroughTheDatabaseAsync()
     {
         // Arrange

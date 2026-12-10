@@ -198,7 +198,7 @@ public class NodeServiceExtensionsTests
 
     [Theory]
     [InlineData(null, null, false)]
-    [InlineData("Database", null, false)]
+    [InlineData("None", "true", false)]
     [InlineData(null, "true", false)]
     [InlineData("Database", "true", true)]
     public async Task Given_NodeServices_When_Composed_Then_TheShrincsCounterStoreIsTheGatedDatabaseStore(
@@ -233,6 +233,21 @@ public class NodeServiceExtensionsTests
                 () => shrincs.SignStatefulAsync(secretKey, new byte[] { 1 }, default,
                                                 cancellationToken: TestContext.Current.CancellationToken));
         }
+    }
+
+    [Fact]
+    public async Task Given_TheShrincsDatabaseStoreWithoutTheExperimentalGate_When_Resolved_Then_TheOptionsAreRefused()
+    {
+        // Arrange - the option alone would silently refuse every signature: it is a configuration error
+        var services = new ServiceCollection();
+        services.AddNltgNodeServices(BuildConfiguration(("Shrincs:CounterStore", "Database")),
+                                     NodeSigningIdentityFixture.CreateSecureKeyManager());
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+
+        // Act & Assert
+        var exception = Assert.Throws<OptionsValidationException>(
+            () => provider.GetRequiredService<Domain.Crypto.Interfaces.IShrincsCounterStore>());
+        Assert.Contains("AllowExperimentalFeatures", Assert.Single(exception.Failures));
     }
 
     [Fact]

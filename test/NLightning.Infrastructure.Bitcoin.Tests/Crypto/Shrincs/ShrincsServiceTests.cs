@@ -116,6 +116,62 @@ public class ShrincsServiceTests
     }
 
     [Fact]
+    public async Task Given_AFencedProcess_When_Signed_Then_NothingIsSignedAndNoCounterIsClaimed()
+    {
+        // Arrange (NL-1438 review, P4): every signature is an effect the node write fence is asked about first
+        var store = new Mock<IShrincsCounterStore>(MockBehavior.Strict);
+        var fence = new NLightning.Tests.Utils.Mocks.FakeNodeWriteFence();
+        var service = new ShrincsService(store.Object, fence);
+        var (secretKey, publicKey) = service.GenerateKey(s_seed, ShrincsStructure.Balanced(2));
+
+        // Act: allowed, then fenced
+        var allowed = service.SignStateless(secretKey, new byte[] { 1 }, default);
+        fence.Refuse = true;
+
+        // Assert: stateful (before any claim: the strict store saw no call), stateless and deterministic refuse
+        Assert.True(service.Verify(new byte[] { 1 }, allowed, default, publicKey));
+        foreach (var policy in new[] { ShrincsExhaustionPolicy.Fail, ShrincsExhaustionPolicy.Stateless })
+        {
+            var refusal = await Assert.ThrowsAsync<ShrincsStateException>(
+                              () => service.SignStatefulAsync(secretKey, new byte[] { 1 }, default, policy, Ct));
+            Assert.IsType<Domain.Node.Fencing.NodeFencedException>(refusal.InnerException);
+        }
+
+        Assert.Throws<ShrincsStateException>(() => service.SignStateless(secretKey, new byte[] { 1 }, default));
+        Assert.Throws<ShrincsStateException>(
+            () => service.SignStatelessDeterministic(secretKey, new byte[] { 1 }, default));
+        Assert.Equal(5, fence.Effects.Count);
+        Assert.All(fence.Effects, effect => Assert.Equal(Domain.Node.Fencing.NodeEffect.Sign, effect));
+        store.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Given_AStoreThatStopsSigningAfterTheClaim_When_Signed_Then_NoSignatureIsMade()
+    {
+        // Arrange (P5): a restore detected between the claim and the signature
+        var store = new Mock<IShrincsCounterStore>();
+        var stopped = false;
+        store.Setup(s => s.ClaimAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<ulong>(), It.IsAny<ReadOnlyMemory<byte>>(),
+                                      It.IsAny<CancellationToken>()))
+             .Callback(() => stopped = true)
+             .ReturnsAsync(0UL);
+        store.As<IShrincsSigningGate>().Setup(g => g.ThrowIfStatefulSigningStopped()).Callback(() =>
+        {
+            if (stopped)
+                throw new ShrincsStateException("a restore was detected");
+        });
+        var service = new ShrincsService(store.Object);
+        var (secretKey, _) = service.GenerateKey(s_seed, ShrincsStructure.Balanced(2));
+
+        // Act & Assert: the claim ran, the gate was asked after it, nothing was signed
+        await Assert.ThrowsAsync<ShrincsStateException>(
+            () => service.SignStatefulAsync(secretKey, new byte[] { 1 }, default, cancellationToken: Ct));
+        store.Verify(s => s.ClaimAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<ulong>(),
+                                       It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Once);
+        store.As<IShrincsSigningGate>().Verify(g => g.ThrowIfStatefulSigningStopped(), Times.Once);
+    }
+
+    [Fact]
     public async Task Given_ArgumentsThatAreRefused_When_Signed_Then_NoCounterIsClaimed()
     {
         // Arrange

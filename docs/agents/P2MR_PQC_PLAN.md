@@ -177,11 +177,14 @@ the py-pqln peer and the node all use it. The builders are `Shrincs.Cached.cs`.
   secret key when it is built (a key whose trees do not hash to its roots is not cached), a bottom subtree
   against its root in the top, and `ShrincsService` verifies every signature made with the cache before it
   returns it; one that does not verify drops the key's nodes and is made again from the seed. `Clear` and
-  `Remove` are always safe; an evicted or dropped key is rebuilt by its next signature.
+  `Remove` are always safe; an evicted or dropped key is rebuilt by its next signature. A build holds a lock of
+  its own key only, so a cold build of a large tree (15 s at depth 20) never delays another key.
 - **Budget.** `MaxBytes`, default 64 MiB for all keys together, least recently used key evicted first; a key that
   alone exceeds it is not kept. A channel key (balanced 8, the py-pqln parameters) takes 24 KiB with its
-  stateless top, so the default holds about 2,700 keys, 500 channels' worth. `MaxBytes = 0` keeps nothing and
-  still builds in parallel; `Enabled = false` is the old single-threaded code.
+  stateless top, so the default holds about 2,700 keys, 500 channels' worth. `MaxBytes = 0` keeps nothing: a
+  stateful signature then computes its path from the seed as without a cache (building the whole tree for one
+  path would cost more), and only key generation and the stateless path build in parallel; `Enabled = false` is
+  the old single-threaded code throughout.
 - **Byte-exact.** `ShrincsTreeCacheTests`: both specification CSV fingerprints regenerated through the cache
   (cold and warm), and for 14 structures (balanced 1-10 with subtree heights 1-8, unbalanced 1-255) random keys
   signed at both sides of every boundary (first and last counter, a bottom subtree, the half of the tree, the last
@@ -311,6 +314,23 @@ Infrastructure.Repositories `Database/Crypto/`. `IShrincsCounterStore` itself is
 6. `INodeWriteFence.CheckSaveAsync` on that transaction, then the commit. A refusal rolls everything back. The
    fence is asked for a claim that only reads too: a fenced process gets no counter, new or old.
 
+Two rules around it (review fixes, 2026-12-10):
+
+- **A context of its own.** Every write of the repository refuses when its context already has an open
+  transaction or staged changes. Inside a caller's transaction the claim would not be committed when the call
+  returns, so a rollback after the signature would hand the counter out again, and the claim's save would flush
+  the caller's changes. The store opens a scope per call.
+- **Durable when it returns.** On Postgres every write transaction runs `SET LOCAL synchronous_commit = on`,
+  whatever the session or server default is (proved against a session set to `off`). SQLite runs
+  `synchronous=FULL`. On SQL Server the database must not force delayed durability
+  (`DELAYED_DURABILITY = FORCED`); that is not checked.
+
+**In `ShrincsService`.** With a node write fence every signature, stateless ones included, asks
+`CheckEffectAsync(Sign)` first, as `LocalLightningSigner` does: a fenced process signs nothing and is refused
+before it claims. After the claim is committed the service asks the store once more
+(`IShrincsSigningGate`): a restore detected between the claim and the signature still stops the signature (the
+counter is lost either way).
+
 The claim is committed when `ClaimAsync` returns, which is before `ShrincsService` signs. A crash after the
 commit burns the counter: after the restart another message gets the next one, and only the message it was
 claimed for can still use it. Counters are gap-free and never decrease.
@@ -329,15 +349,37 @@ this database is older than the node's history, marks **every** key of the datab
 | `restorechanbackup` (IPC 23) and LND gRPC `RestoreChannelBackups` | `ChannelRestoreService.RestoreAsync` | a channel is about to be restored, inside the key index hold, before anything is written | the restore aborts, nothing written |
 | peer storage | `PeerStorageService.HandleRetrievalAsync` | a peer hands back a backup of ours naming channels the database lacks (the blob the operator then restores with `restorechanbackup`) | logged; see below |
 | start-up backup check | `BackupFileKeyIndexGuard.RaiseAsync` | `channel.backup` holds channels the database lacks | logged; see below |
-| data loss | `ChannelReestablishMessageHandler.PersistDataLossAsync` | a peer's `channel_reestablish` proves our state is older than its own (the only detector of a database rolled back to a snapshot) | logged; see below |
+| data loss | `ChannelReestablishMessageHandler.PersistDataLossAsync` | a peer's `channel_reestablish` proves our state is older than its own (the only detector of a database rolled back to a snapshot); the mark is asked for **before** the channel's data-loss flag is saved | logged; written after a restart, see below |
+| a saved data-loss flag | `ShrincsCounterDbStore`, before the first counter of a process | a channel that is not Closed or Stale carries the data-loss flag (a proven data loss or a restored recovery channel) while a key may still sign statefully: an earlier mark was never written | nothing is handed out until the check passes |
 | a key with unknown history | `IShrincsRestoreGuard.ImportStatelessOnlyAsync` | any key not generated just now (an imported or re-derived key, a key of a restored channel): the caller's duty; nothing in the node imports SHRINCS keys yet | the import fails |
 
 A mark that cannot be written (a fenced process, a database error) latches the store: from the moment a restore
-is detected until a mark is committed, this process hands out no counter at all, and the detectors find the
-restore again after a restart. Marks are written under the fence, but the guard is not behind the experimental
-gate: marking only ever takes signing away.
+is detected until a mark is committed, this process hands out no counter at all. Marks that run at once never
+reopen it for each other: each has a sequence number, and the store is open only when none is pending and the
+latest failure is older than the latest commit. The latch is memory; what survives a restart is the evidence. The
+backup file and the peer's copy are found again by their detectors. A proven data loss is seen only once (a
+Failed channel is answered with its error from then on), so its flag on the channel row is the evidence: the
+store reads it before the first counter of every process and marks then. Until that channel is Closed, every
+start marks the keys registered since, which is the cautious side: a node with an unresolved data loss has a
+database it cannot trust.
 
-What the marks do not cover (NL-1457): a database restored from a snapshot is seen only when one of the detectors
+A database without a key that may still sign statefully needs no write: the mark is one plain read, without a
+transaction or the fence, so `restorechanbackup` on a node that never used SHRINCS is not held up by it. With
+such a key the restore still fails closed. Marks are written under the fence, but the guard is not behind the
+experimental gate: marking only ever takes signing away.
+
+**Replication (a requirement on the host).** A counter that was committed and then lost is a key used twice, and
+nothing in one database can see its own missing tail. `SET LOCAL synchronous_commit = on` makes the claim wait
+for the primary's flush and for a synchronous standby when one is configured; it cannot make an asynchronous
+replica current. **Stateful SHRINCS signing requires that no instance is ever promoted from an asynchronous
+replica, and that no database is restored from a snapshot, without marking every key stateless-only first**: run
+synchronous replication (a quorum that includes every promotable standby) or do not promote. This is the durable
+commit rule of `INodeWriteFence` (NL-1378), with a worse failure: there a lost write loses a state, here it
+gives away a key. A guard that would find such a replacement by itself (a database generation checked against a
+file on the host) is designed and not built: NL-1457.
+
+What the marks do not cover (NL-1457): a database restored from a snapshot, or a standby promoted from an
+asynchronous replica, is seen only when one of the detectors
 above fires (no channel proves data loss on a node without channels), and a restore into a **fresh** database has
 no rows to mark, so whatever re-derives the keys of restored channels must import them with
 `ImportStatelessOnlyAsync` and never register them. The channel key index raise (NL-1392) keeps new channels on
@@ -346,8 +388,10 @@ new indexes, hence new keys.
 **In the node.** `AddRepositoriesInfrastructureServices` replaces `UnconfiguredShrincsCounterStore` with
 `ShrincsCounterDbStore`, which is behind the experimental gate: it registers keys and hands out counters only
 with `Shrincs:CounterStore=Database` (`ShrincsOptions`) **and** `Features:AllowExperimentalFeatures=true`.
-Without both, which is the default, every call refuses before any database access, as before. Nothing in the node
-calls the SHRINCS service.
+Without both, which is the default, every call refuses before any database access, as before. The section is
+validated at the start and by `--check-config`: `Database` without the feature gate, or an unknown store, is an
+error. The config template writes `"Shrincs": { "CounterStore": "None" }`. Nothing in the node calls the SHRINCS
+service.
 
 **Proofs.** `Integration.Tests/Persistence/ShrincsCounterStoreProof`, run on a SQLite file
 (`ShrincsCounterStoreSqliteTests`) and on Postgres (`Docker/ShrincsCounterPostgresTests`, cluster suite
@@ -355,8 +399,13 @@ calls the SHRINCS service.
 workers, shared and own digests: one counter per digest, no counter twice, no gap), a crash between claim and
 sign, a fenced process (no new counter, no old counter, no registration, no signature, nothing written), the
 idempotent re-sign, an exhausted key, a key registered twice, an unregistered key, a damaged row, stateless-only
-keys, the closed gate, the latch, and the service signing through the database. The restore hooks have unit tests
-in Application.Tests; the gate in `NodeServiceExtensionsTests`.
+keys, the closed gate, the latch, and the service signing through the database; since the review also a mark of
+everything racing claims in two processes, eight registrations of one key at once, a write inside a caller's
+transaction or unit of work, a failed data-loss mark written after the restart, a closed data-loss channel, a
+database without stateful keys under a refusing fence, and (Postgres) `synchronous_commit` inside each write
+transaction of a session set to `off`. `ShrincsCounterDbStoreLatchTests` drives concurrent marks by hand. The
+restore hooks have unit tests in Application.Tests; the gate and the validation in `NodeServiceExtensionsTests`
+and `ConfigurationCheckTests`; the fenced signature and the gate after the claim in `ShrincsServiceTests`.
 
 For channel keys §8.3 ties the counter to the commitment number as well; that is P3 work.
 

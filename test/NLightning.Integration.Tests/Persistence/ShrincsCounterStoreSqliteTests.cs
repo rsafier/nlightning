@@ -61,6 +61,30 @@ public sealed class ShrincsCounterStoreSqliteTests : IDisposable
         _proof.ARestoreMarkThatCannotBeWrittenStopsStatefulSigningAsync();
 
     [Fact]
+    public Task Given_ADataLossMarkThatFailed_When_TheNodeRestarts_Then_TheKeysAreMarkedBeforeAnyCounter() =>
+        _proof.ADataLossMarkThatFailedIsWrittenAfterARestartAsync();
+
+    [Fact]
+    public Task Given_ADataLossChannel_When_ItIsClosed_Then_NewKeysKeepTheirCounters() =>
+        _proof.AClosedDataLossChannelNoLongerMarksNewKeysAsync();
+
+    [Fact]
+    public Task Given_ACallersTransactionOrStagedChanges_When_TheStateIsWritten_Then_ItIsRefused() =>
+        _proof.AWriteInsideACallersTransactionOrUnitOfWorkIsRefusedAsync();
+
+    [Fact]
+    public Task Given_NoStatefulKey_When_ARestoreMarksEverything_Then_NothingIsWrittenEvenWhenFenced() =>
+        _proof.ADatabaseWithoutStatefulKeysIsNotWrittenByARestoreMarkAsync();
+
+    [Fact]
+    public Task Given_ClaimsRunningInTwoProcesses_When_ARestoreMarksEverything_Then_NoCounterIsCommittedAfterIt() =>
+        _proof.ARestoreMarkRacingClaimsStopsThemAllAsync();
+
+    [Fact]
+    public Task Given_ConcurrentRegistrationsOfOneKey_When_TheyRace_Then_ItIsRegisteredOnce() =>
+        _proof.ConcurrentRegistrationsOfOneKeyRegisterItOnceAsync();
+
+    [Fact]
     public Task Given_TheShrincsService_When_ItSignsThroughTheDatabase_Then_CountersAndSignaturesAreRight() =>
         _proof.TheServiceSignsThroughTheDatabaseAsync();
 }

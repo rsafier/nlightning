@@ -6,6 +6,7 @@ using Domain.Crypto.Constants;
 using Domain.Crypto.Interfaces;
 using Domain.Crypto.Models;
 using Domain.Exceptions;
+using Domain.Node.Fencing;
 
 /// <summary>
 /// <see cref="IShrincsService"/> over the module <see cref="Shrincs"/>, with <b>one</b> counter store bound at
@@ -23,6 +24,11 @@ using Domain.Exceptions;
 /// signature made with it is verified before it is returned, and one that does not verify drops the key's nodes and
 /// is made again from the seed.
 /// </para>
+/// <para>
+/// With a node write fence (NL-1341) every signature, stateless ones included, is an effect the fence is asked
+/// about first (<see cref="NodeEffect.Sign"/>, as the local Lightning signer does): a fenced process signs nothing,
+/// and a stateful call is refused before it claims a counter.
+/// </para>
 /// </remarks>
 internal sealed class ShrincsService : IShrincsService
 {
@@ -31,19 +37,25 @@ internal sealed class ShrincsService : IShrincsService
     private readonly IShrincsCounterStore _counterStore;
     private readonly ulong _maxLeaves;
     private readonly ShrincsTreeCache? _cache;
+    private readonly INodeWriteFence? _writeFence;
 
-    public ShrincsService(IShrincsCounterStore counterStore) : this(counterStore, ShrincsConstants.DefaultMaxLeaves)
+    /// <param name="counterStore">The durable one-time state of every key this service signs with.</param>
+    /// <param name="writeFence">The node write fence, asked before every signature; null checks nothing.</param>
+    public ShrincsService(IShrincsCounterStore counterStore, INodeWriteFence? writeFence = null)
+        : this(counterStore, ShrincsConstants.DefaultMaxLeaves, null, writeFence)
     {
     }
 
     /// <param name="counterStore">The durable one-time state of every key this service signs with.</param>
     /// <param name="maxLeaves">The largest stateful tree this instance generates and signs with.</param>
     /// <param name="cacheOptions">The tree cache; null is the default cache.</param>
+    /// <param name="writeFence">The node write fence, asked before every signature; null checks nothing.</param>
     public ShrincsService(IShrincsCounterStore counterStore, ulong maxLeaves,
-                          ShrincsTreeCacheOptions? cacheOptions = null)
+                          ShrincsTreeCacheOptions? cacheOptions = null, INodeWriteFence? writeFence = null)
     {
         ArgumentNullException.ThrowIfNull(counterStore);
         _counterStore = counterStore;
+        _writeFence = writeFence;
         _maxLeaves = maxLeaves;
         cacheOptions ??= new ShrincsTreeCacheOptions();
         _cache = cacheOptions.Enabled ? new ShrincsTreeCache(cacheOptions) : null;
@@ -96,6 +108,9 @@ internal sealed class ShrincsService : IShrincsService
         if (capacity > 0)
             Shrincs.CheckStructure(structure, _maxLeaves);
 
+        // A fenced process is refused here, before a counter is spent on a signature it may not make
+        CheckSignFence();
+
         var digest = MessageDigest(context.Span, message.Span);
         ulong? counter = null;
         if (capacity > 0)
@@ -117,6 +132,10 @@ internal sealed class ShrincsService : IShrincsService
         var claimed = counter.Value;
         if (claimed >= capacity || structure.LeafPosition(claimed) is null)
             throw new ShrincsStateException($"The SHRINCS counter store returned counter {claimed}, out of range");
+
+        // The claim is committed. A store that learned of a restore meanwhile stops the signature (the counter is
+        // lost either way)
+        (_counterStore as IShrincsSigningGate)?.ThrowIfStatefulSigningStopped();
 
         var digestHex = Convert.ToHexString(digest);
         lock (_signedLock)
@@ -140,6 +159,7 @@ internal sealed class ShrincsService : IShrincsService
     public byte[] SignStateless(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> context,
                                 byte[]? optRand = null)
     {
+        CheckSignFence();
         if (optRand is not null)
             return SignWithCache(secretKey, message, context, null, optRand);
 
@@ -150,8 +170,29 @@ internal sealed class ShrincsService : IShrincsService
 
     /// <inheritdoc/>
     public byte[] SignStatelessDeterministic(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> message,
-                                             ReadOnlySpan<byte> context) =>
-        SignWithCache(secretKey, message, context, null, default);
+                                             ReadOnlySpan<byte> context)
+    {
+        CheckSignFence();
+        return SignWithCache(secretKey, message, context, null, default);
+    }
+
+    /// <summary>
+    /// Asks the node write fence whether this process may sign. Any exception of the fence is a refusal.
+    /// </summary>
+    private void CheckSignFence()
+    {
+        if (_writeFence is null)
+            return;
+
+        try
+        {
+            _writeFence.CheckEffect(NodeEffect.Sign);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            throw new ShrincsStateException("The node write fence refused the SHRINCS signature", e);
+        }
+    }
 
     /// <inheritdoc/>
     public bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context,

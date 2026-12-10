@@ -378,7 +378,19 @@ public static class NodeServiceExtensions
 
         // The experimental SHRINCS signer (NL-1438): off unless Shrincs:CounterStore=Database and
         // Features:AllowExperimentalFeatures; the database counter store itself comes with the repositories
-        services.Configure<ShrincsOptions>(configuration.GetSection(ShrincsOptions.SectionName));
+        // Checked at the start and by --check-config: the database store without the experimental gate is an error
+        services.AddOptions<ShrincsOptions>()
+                .Bind(configuration.GetSection(ShrincsOptions.SectionName))
+                .Validate<IOptions<NodeOptions>>((options, node) =>
+                 {
+                     var errors = options.GetValidationErrors(node.Value.Features);
+                     if (errors.Count > 0)
+                         throw new OptionsValidationException(ShrincsOptions.SectionName, typeof(ShrincsOptions),
+                                                              errors);
+
+                     return true;
+                 })
+                .ValidateOnStart();
         if (!signingOptions.IsVls)
             services.AddPeerStorageServices();
         // listpeerstorage (wave lh1 L4, ClientCommand 32, NL-432)

@@ -11,7 +11,8 @@ using Models;
 /// </summary>
 /// <remarks>
 /// Every refusal is a <see cref="Exceptions.ShrincsStateException"/>; a database or fence failure is thrown as it
-/// is, and the caller treats any exception as a refusal to sign. Use it from a scope that stages nothing else.
+/// is, and the caller treats any exception as a refusal to sign. Every write refuses when its context is inside a
+/// caller's transaction or has staged changes: use it from a scope of its own.
 /// </remarks>
 public interface IShrincsCounterDbRepository
 {
@@ -42,4 +43,13 @@ public interface IShrincsCounterDbRepository
 
     /// <summary>Marks every stored key stateless-only and returns how many were newly marked.</summary>
     Task<int> MarkAllStatelessOnlyAsync(string reason, CancellationToken cancellationToken = default);
+
+    /// <summary>How many keys may still sign statefully (a plain read: no transaction, no fence).</summary>
+    Task<int> CountStatefulKeysAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Whether a channel that is not closed yet carries the data-loss flag: a peer proved that this database is
+    /// older than the node's history, or the channel was restored from a backup (a plain read).
+    /// </summary>
+    Task<bool> HasUnresolvedDataLossAsync(CancellationToken cancellationToken = default);
 }

@@ -249,11 +249,56 @@ public class ShrincsTreeCacheTests
             Assert.InRange(cache.TotalBytes, 1, budget);
         }
 
-        // A budget of nothing keeps nothing and still signs.
+        // A budget of nothing keeps nothing and builds no tree for a stateful path: it signs as without a cache.
         var none = NewCache(maxBytes: 0);
         Assert.Equal(Shrincs.Sign("m"u8, default, keys[0], 7), Shrincs.Sign("m"u8, default, keys[0], 7, cache: none));
+        Assert.Equal(Shrincs.Sign("m"u8, default, keys[0], null), Shrincs.Sign("m"u8, default, keys[0], null, cache: none));
         Assert.Equal(0, none.Count);
         Assert.Equal(0, none.TotalBytes);
+        Assert.Equal(0, none.Builds);
+    }
+
+    [Fact]
+    public async Task Given_OneKeysTreeBeingBuilt_When_AnotherKeySigns_Then_ItDoesNotWait()
+    {
+        // Arrange (review C5): the build lock is per key. Hold key A's, as a cold build of a large tree would
+        var cache = NewCache(subtreeHeight: 2);
+        var (keyA, _) = Shrincs.KeyGen(RandomNumberGenerator.GetBytes(ShrincsConstants.SeedLen), ShrincsStructure.Balanced(4));
+        var (keyB, _) = Shrincs.KeyGen(RandomNumberGenerator.GetBytes(ShrincsConstants.SeedLen), ShrincsStructure.Balanced(4));
+        var ct = TestContext.Current.CancellationToken;
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            var gate = cache.EnterBuild(ShrincsTreeCache.KeyId(keyA));
+            try
+            {
+                lock (gate)
+                {
+                    held.SetResult();
+                    release.Wait(ct);
+                }
+            }
+            finally
+            {
+                cache.LeaveBuild(ShrincsTreeCache.KeyId(keyA), gate);
+            }
+        }, ct);
+        await held.Task;
+
+        // Act: B builds and signs while A's build lock is held; A's own signature waits for it
+        var signedB = await Task.Run(() => Shrincs.Sign("m"u8, default, keyB, 3, cache: cache), ct)
+                                .WaitAsync(TimeSpan.FromSeconds(30), ct);
+        var signingA = Task.Run(() => Shrincs.Sign("m"u8, default, keyA, 3, cache: cache), ct);
+        var waited = await Task.WhenAny(signingA, Task.Delay(300, ct)) != signingA;
+        release.Set();
+        await holder;
+
+        // Assert
+        Assert.Equal(Shrincs.Sign("m"u8, default, keyB, 3), signedB);
+        Assert.True(waited);
+        Assert.Equal(Shrincs.Sign("m"u8, default, keyA, 3), await signingA);
+        Assert.Equal(2, cache.Count);
     }
 
     [Fact]
