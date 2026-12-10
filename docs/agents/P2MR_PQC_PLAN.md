@@ -1,7 +1,8 @@
 # P2MR and post-quantum signatures (SHRINCSNET): plan and spike record
 
 Epic **NL-1430**. Status: P0, P1 and P2 built as experimental library code and a console tool (wave `p2mr-spike`,
-2026-12-09); P3 is a design section only. Nothing here is used by the node, and nothing is on by default.
+2026-12-09); P3 is a design section only; an isolated experimental peer interoperates with py-pqln, an independent
+prototype of SHRINCS channels (§9). Nothing here is used by the node, and nothing is on by default.
 
 ## 1. What SHRINCSNET is
 
@@ -140,7 +141,8 @@ nothing resolves them in the node.
   stateless sign 1.0 s; stateful sign 28 ms (unbalanced 32), 80 ms (balanced 8), 1.1 s (balanced 12), 20 s
   (balanced 16), because the authentication path is recomputed from the seed for every signature and nothing is
   cached; key generation 0.25 s to 22 s the same way; SHRINCS verify 0.3 ms.
-- `P2mrSpendVerifier` implements the opcodes of the wallet's templates and of the vectors. Any other opcode is
+- `P2mrSpendVerifier` implements the opcodes of the wallet's templates, of the vectors and of the channel scripts
+  of §9 (`OP_SIZE`, `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`). Any other opcode is
   `UnsupportedOpcode`, never a pass. It is a self-check, not a consensus implementation.
 - The stateful tree is capped at 2^16 one-time keys (`ShrincsConstants.DefaultMaxLeaves`).
 
@@ -307,7 +309,207 @@ channel type protects **funds on chain**, not privacy or the peer link: an attac
 impersonate a node and read onions, but cannot sign a commitment, a close or a penalty. Channel keys must come from
 the seed through hashes only, never from secp256k1 scalars.
 
-## 9. Phases
+## 9. py-pqln interop: the concrete reference for the channel type
+
+`github.com/ZeusLN/py-pqln` (branch `master`, commit `d5737a3c4f7448cd0bc81eddb061c688c2c88959`, MIT, Python
+standard library plus the functional test framework of the SHRINCSNET fork) is a working prototype of a
+Poon-Dryja channel signed with SHRINCS over P2MR. All of it was read (`pqln/{node,channel,scripts,keys,chain,
+wallet,fw,cli}.py`, `tests/e2e_regtest.py`, `tools/`, `docs/hybrid-keys.md`) and treated as data; its own e2e
+passes here against a native build of the fork's bitcoind. Its design replaces §8 as the concrete starting point.
+`tools/NLightning.Pqln` is a compatible peer (NL-1441) and `test/NLightning.Pqln.Tests` proves it (NL-1442).
+
+### 9.1 Peer protocol (not BOLT)
+
+JSON objects, one per line, over plain TCP; py-pqln binds 127.0.0.1. Byte strings are lower-case hex. Every
+message but `init` carries `channel_id` (64 hex characters chosen at random by the opener, not derived from the
+funding outpoint). A message for an unknown channel is dropped unless it is `open_channel`.
+
+| Message | Fields |
+|---|---|
+| `init` | `node_id` (`SHA256(seed ‖ "pqln/node_id")`, hex), `network` (`regtest` or `signet`); sent by both sides at once, a mismatch ends the connection |
+| `open_channel` | `funding_sat`, `feerate` (sat/vB, for the channel's life), `dust_limit` (546), `to_self_delay` (the delay the sender imposes on the receiver), `keys` (seven public keys by role), `first_revocation_hash` |
+| `accept_channel` | `to_self_delay`, `minimum_depth`, `keys`, `first_revocation_hash` (accepts need `funding_sat` of 20,000 or more) |
+| `funding_created` | `funding_txid`, `funding_vout`, `sig` (for the accepter's commitment 0) |
+| `funding_signed` | `sig` (for the opener's commitment 0); only then is the funding broadcast |
+| `channel_ready` | `next_revocation_hash` (for commitment 1), sent at `minimum_depth` after the funding output was checked on chain |
+| `update_add_htlc` | `id` (must be the next id of the channel), `amount_msat`, `payment_hash`, `cltv_expiry` |
+| `update_fulfill_htlc` / `update_fail_htlc` | `id`, `preimage` for a fulfill; only the receiver of an HTLC settles it |
+| `commitment_signed` | `sig`, `htlc_sigs` (HTLC id as a string → signature) |
+| `revoke_and_ack` | `secret` (of the commitment just replaced), `next_revocation_hash` (for commitment n + 2) |
+| `shutdown` | `scriptpubkey` |
+| `closing_signed` | `fee_sat`, `leaf` (`pqc` or `ecc`), `sig` |
+| `error` | `message` |
+
+Missing: `channel_reestablish`, `update_fee`, anchors, gossip, onion, routing, any size limit. Payments are single
+hop: an invoice is `pqln:<node_id>:<msat>:<payment_hash>`, the payer uses `cltv_expiry = height + 40`, the payee
+fulfills when the amount covers the invoice and the expiry is 10 blocks away or more, else it fails the HTLC.
+
+**Update rounds are serialized.** The proposer sends its updates and a `commitment_signed` (for the peer's next
+commitment); the responder verifies, stores its new commitment and answers `revoke_and_ack`, then its own
+`commitment_signed`; the proposer answers `revoke_and_ack`. One payment is two rounds (add, then the payee's
+fulfill), so each side's commitment number rises by 2 per payment. Proposals that cross fail the round.
+
+**Cooperative close:** `shutdown` both ways (no HTLCs), then the initiator sends `closing_signed` with the fee it
+computed and the leaf it chose; the responder recomputes the fee (it must be equal), verifies, signs, broadcasts
+and answers `closing_signed`. No fee negotiation.
+
+**Control port:** one JSON line `{"method", "params"}` per connection: `getinfo`, `connect`, `open`,
+`listchannels`, `invoice` (optionally `hold`), `pay`, `payasync`, `close`, `forceclose`, `cheat`, `pqaddress`.
+
+### 9.2 Keys and derivation
+
+Per channel and side, from the 32-byte node seed and a per-node channel index (4 bytes, big-endian):
+
+| Role | Kind | Derivation | In scripts |
+|---|---|---|---|
+| `funding`, `htlc`, `delayed`, `payment`, `revocation` | SHRINCS, balanced tree of depth 8 (structure `01 08`) | `shrincs_keygen(SHA384(seed ‖ "pqln/shrincs/" ‖ role ‖ index))` | 49 bytes: `0x01` ‖ key |
+| `funding_ecc`, `payment_ecc` | P-521 | the reference `generate_key(SHA256(seed ‖ "pqln/p521/" ‖ role ‖ index))` | 66 bytes |
+| per-commitment secret n | 32 bytes | `HMAC-SHA256(SHA256(seed ‖ "pqln/percommit/" ‖ index), n as 8 bytes big-endian)` | `revocation_hash_n = SHA256(secret_n)` |
+
+Nothing is tweaked per commitment: keys are static, and a script is unique per commitment only through its
+revocation hash. Our peer uses the same derivation, so one seed gives the same keys in both implementations (a
+vector test).
+
+### 9.3 Script trees, byte for byte
+
+Scripts as the framework's `CScript` encodes them: keys and hashes as direct pushes (`0x31` + 49 bytes, `0x42` + 66
+bytes, `0x20` + 32 bytes), integers 1 to 16 as `OP_1`..`OP_16`, other integers as minimal little-endian pushes (so
+`32` is `01 20`). A tree given as `[a, b]` is one branch; `[a, [b, c]]` puts `a` one level deep and `b`, `c` two
+levels deep. Leaf version 0xc2 unless marked ECC (0xc4).
+
+| Output | Leaves |
+|---|---|
+| funding | `pqc`: `<A> OP_CHECKSIGVERIFY <B> OP_CHECKSIG` (`31 A ad 31 B ac`, 102 bytes) with A, B the SHRINCS funding keys in byte order; `ecc` (0xc4): the same with the P-521 funding keys in the order of their owners' SHRINCS keys |
+| to_local, and the output of every HTLC transaction | `delayed`: `<delay> OP_CHECKSEQUENCEVERIFY OP_DROP <delayed> OP_CHECKSIG`; `revoke`: `OP_SHA256 <revocation_hash> OP_EQUALVERIFY <counterparty revocation> OP_CHECKSIG` (`a8 20 H 88 31 K ac`) |
+| to_remote | `pqc`: `<payment> OP_CHECKSIG`; `ecc` (0xc4): `<payment_ecc> OP_CHECKSIG`. No CSV |
+| offered HTLC (on the offerer's commitment) | `success`: `OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <payment_hash> OP_EQUALVERIFY <counterparty htlc> OP_CHECKSIG`; then `[timeout, revoke]` with `timeout`: `<holder htlc> OP_CHECKSIGVERIFY <counterparty htlc> OP_CHECKSIG` |
+| received HTLC | `success`: `OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <payment_hash> OP_EQUALVERIFY <holder htlc> OP_CHECKSIGVERIFY <counterparty htlc> OP_CHECKSIG`; then `[timeout, revoke]` with `timeout`: `<cltv_expiry> OP_CHECKLOCKTIMEVERIFY OP_DROP <counterparty htlc> OP_CHECKSIG` |
+
+Witnesses: 2-of-2 leaves take `<sig of second key> <sig of first key>`; the received-HTLC success leaf takes
+`<counterparty sig> <holder sig> <preimage>`; the revocation leaf `<revocation sig> <secret>`; a single-key leaf
+with a preimage `<sig> <preimage>`. Every signature is over the P2MR message with SIGHASH_ALL and ends in `0x01`:
+661 bytes for SHRINCS (`key_version` 1), 133 bytes for P-521 (`key_version` 0).
+
+### 9.4 Transactions
+
+All version 2. A snapshot names the parties "opener" and "accepter", so both sides build the same bytes.
+
+- **Commitment n of a holder:** one input, the funding outpoint, with `nSequence = 0x80 << 24 | (o >> 24)` and
+  `nLockTime = 0x20 << 24 | (o & 0xffffff)`, where `o = n XOR obscure` and `obscure` is the last six bytes of
+  `SHA256(opener payment key ‖ accepter payment key)` (the 49-byte SHRINCS keys). Outputs: every HTLC whose
+  `amount_msat / 1000` less its HTLC transaction fee reaches the dust limit; `to_local` and `to_remote` when the
+  balance (`msat / 1000`, the opener's less the fee) reaches the dust limit; sorted by (amount, scriptPubKey,
+  CLTV expiry), stably. Fee: `feerate x vsize` of the transaction with every untrimmed HTLC, **both** balance
+  outputs and a witness of two 661-byte placeholders; the opener pays it or the update fails.
+- **HTLC-timeout / HTLC-success:** one input (the HTLC output, `nSequence` 0), one output (the holder's `delayed`
+  tree for that commitment), `nLockTime` = `cltv_expiry` for a timeout and 0 for a success, fee `feerate x vsize`
+  with placeholder signatures (and a 32-byte preimage for a success), spent through the `timeout` or `success`
+  2-of-2 leaf. `commitment_signed` carries one `htlc` key signature for each.
+- **Closing:** the funding input with `nSequence 0xfffffffd`, each party's balance (the opener's less the fee) to
+  its shutdown script when it reaches the dust limit, sorted by (amount, script); fee `feerate x vsize` of the
+  fee-less transaction through the chosen leaf (1,008 sat for the SHRINCS leaf, 496 sat for the P-521 leaf at
+  2 sat/vB).
+- **Sweeps** (not shared between the peers): inputs with `nSequence 0xfffffffd`, or the CSV delay for a `delayed`
+  leaf; `nLockTime` the largest CLTV of the inputs; one output. The **penalty** is one such transaction over every
+  output of the revoked commitment: `to_remote` through our `payment` key, everything else through `revoke`.
+
+Sizes at 2 sat/vB: commitment with two outputs 504 vB; HTLC-success 479 vB;
+HTLC-timeout 469 vB; SHRINCS close 504 vB, P-521 close 248 vB; penalty over two outputs 528 vB; a preimage claim on
+the peer's commitment 301 vB.
+
+### 9.5 SHRINCS counter state
+
+py-pqln keeps one JSON file per key (`keys/<index>-<role>.json`: secret key, public key, structure, `next`, and a
+log of `[counter, SHA256(message)]`). `ShrincsSigner.sign` takes a lock, writes `next + 1` and the log line through
+a temporary file, an fsync of the file, a rename and an fsync of the directory, **then** signs with the old
+counter. It refuses at 256 (`StateExhausted`): the stateless path is never used, because every fee is sized for a
+660-byte signature. A balanced tree makes every signature the same size, which is what makes fixed fees possible.
+
+Use per channel and side: the `funding` key signs once per commitment it gives the peer (the open, then one per
+round), once for a cooperative close and once to broadcast its own commitment; the `htlc` key once per HTLC per
+commitment and once per HTLC transaction it broadcasts; `delayed`, `payment` and `revocation` only for sweeps. A
+payment costs each side two `funding` signatures and one `htlc` signature, so **a channel lasts about 125
+payments** before its funding keys are spent.
+
+Our peer keeps the counters of all keys in one file (`FileShrincsCounterStore`: temporary file, flush to disk,
+rename, an exclusive lock file; no directory fsync, which .NET does not offer) behind `IShrincsCounterStore`, so a
+signature cannot be made without a committed claim; it also refuses at 256, and appends the digest of every
+message signed to a log after signing.
+
+### 9.6 Where it differs from the sketch of §8
+
+| Topic | §8 sketch | py-pqln |
+|---|---|---|
+| Funding tree | SHRINCS 2-of-2, second leaf with separate SHRINCS close keys | SHRINCS 2-of-2 and a P-521 2-of-2 (ECC) leaf; closes may use either; one funding key for commitments and closes |
+| Revocation | SHA-256 preimage leaf plus the peer's static key, over the BOLT 3 shachain | the same leaf; secrets by HMAC of the commitment number, the receiver stores every secret |
+| HTLCs | no pre-signed HTLC transactions (delay folded into the outputs) | BOLT 3's shape: HTLC-timeout and HTLC-success, one more signature per HTLC per commitment |
+| Signature path | stateful with the counter tied to the commitment number and a `(counter, sighash)` record, or stateless | stateful only, a plain counter per key with a digest log, 256 per key, no fallback |
+| Fees | zero-fee v3 commitments with a pay-to-anchor output | fixed feerate for the channel's life, 661-byte placeholders, the opener pays, no anchors, no `update_fee` |
+| to_remote | static key with a 1-block CSV (anchors rule) | no CSV, plus an ECC leaf |
+| Keys on the wire | TLVs next to the BOLT fields | seven hex keys by role in JSON |
+| Recovery | `channel_reestablish` with the existing data-loss rules | none: a restart during a round loses the channel |
+| Limits | `max_accepted_htlcs`, reserve, dust exposure | none (no reserve, no HTLC count limit; dust 546) |
+
+### 9.7 For a real BOLT extension: keep and change
+
+Keep:
+- the revocation leaf (hash preimage plus the counterparty's static key) and static per-channel keys;
+- two leaves or more on every output, and unilateral paths through PQC leaves only;
+- balanced trees for channel keys: constant-size signatures give constant weights and fees;
+- the counter committed before the signature, with a digest per counter;
+- party-neutral snapshots (opener/accepter), so both sides derive identical transactions;
+- the obscured commitment number, the output ordering, the trimming rule by HTLC transaction fee.
+
+Change:
+- `channel_reestablish` and retransmission (stateful signing is deterministic, so re-signing the same commitment at
+  the same counter is safe; a different one must be refused, §8.3);
+- key budget: 256 signatures end a channel after about 125 payments; larger cached trees, a re-key by splice, or
+  the stateless path for commitments (§8.3, open question 2);
+- the per-HTLC signatures, or their cost: without HTLC transactions a commitment costs one signature;
+- the shachain instead of storing every secret;
+- anchors or zero-fee v3 commitments instead of a feerate fixed at the open;
+- a channel reserve, `max_accepted_htlcs` (about 48 per direction fit a 65,535-byte `commitment_signed` at 661
+  bytes), dust exposure limits;
+- a penalty for the outputs of a revoked HTLC transaction: both implementations sweep only the commitment's own
+  outputs, so a cheater whose HTLC transaction confirms first keeps that HTLC until its CSV delay (the `revoke`
+  leaf is there, nobody uses it);
+- BOLT 8 transport and binary TLVs; a channel id derived from the funding outpoint.
+
+Observations on py-pqln itself (a prototype that says so): signature checks ignore the hash type byte; a message is
+routed by `channel_id` alone, whoever sent it; parameters of `open_channel` are not range-checked. Our peer checks
+the hash type, the owner of a channel, hex lengths and parameter ranges, verifies every transaction with the
+library's P2MR verifier before broadcasting it, dials localhost only and refuses `cheat` outside regtest.
+
+### 9.8 Interop results (P2MR regtest, 2026-12-09)
+
+`scripts/run-pqln-interop.sh`: a native build of the fork's bitcoind (`d8b78453`), a real py-pqln node (`d5737a3`)
+as a subprocess, our peer in the test process. Eleven scenarios, all green in three consecutive runs (about 2
+minutes each). Txids of the last run (regtest, so they exist only in that run's chain):
+
+| Scenario | Result |
+|---|---|
+| (a) we open 1,000,000 sat, pay 200,000 and get 50,000 back, we close through the SHRINCS leaf | closing `5a360fc3a2a39041dbd0d10e1abf3a3e2ed68830b87df862d9667bd8087197ee` (504 vB), outputs 150,000 / 848,992; both at commitment 4 |
+| (a) we open, py closes through the ECC leaf | closing `325025af43db0935dc559702be47bf3282de75d14198895b9afae0a3ee8a36d3` (248 vB), two P-521 signatures |
+| (b) py opens, pays 200,000 and gets 50,000 back, py closes (SHRINCS leaf) | closing `87490c8ac3679c49179b88ab12c522f494b0f5e00d41e6043222e5ba6059e260` (504 vB) |
+| (c) we force close | commitment 2 `cbeb38a7ef25fdea806d0f8c51033f9b0eeca9002dd11d8ba69508333da207f1` (504 vB); py's to_remote sweep `61dc87a45b3a81f5fe9dc846bf36c83df4e70846ae26dac9e514b2eb780cfdb6`; our to_local sweep after 6 blocks `ec159b506d5675f556e7db3cc886c3970a302a605caade5554054aa62a216df2` |
+| (c) py force closes | commitment 2 `24916efa362c599d1e3561ef5c12e87f8358e6e862eefa56d576341e531156c1`; our to_remote sweep `1672d351e867a85db443e7b06626de0a8d348ee6ccb8e4fb83bb7639511c2e24`; py's to_local sweep `5168cc53ecd4be8de0cd2bf16df270206b23c4da758782f796f8287c2d8b2c71` |
+| (d) py broadcasts its revoked commitment 2 | `88337760f390d64d170f63a067ceff7d54d83d841eba580779210e1977c69331`; our penalty `e240a6b474727b2da1dbd6540144da37686342deb91aff2ec3a2482ec1ba0e77` (528 vB, 2 inputs) takes 797,936 of 800,000 sat |
+| (d) we broadcast our revoked commitment 2 (a regtest test command) | `ce1133d8dfb5f8fe195d02737b475667f5235d8739620a6067087d5b6291c11f`; py's penalty `b9dfa90f8a3dcfa5d47010a1b44c6a333a90443fece0d969a1f19287de137cc3` takes 797,936 sat |
+| (e) we hold an HTLC and force close | commitment 1 `a14896d3e92a8b60832deaa63abd994019a527b2e976e356562ff3241c7ddb17`; our HTLC-success (py's pre-signature) `c96b6ddd8c1ff10b3cf26166995796bfa881832cb1865a0af273d451acaf9a0d` (479 vB); its output swept after 6 blocks `ca25fbe56359d71afbdd4cd38ed1bffd68089364d4fdf730ee6408d1707cdd45` |
+| (e) py holds an HTLC and force closes (py-pqln's own scenario 4) | commitment 1 `6ce2c1e57fdf383e5d418f73ef7caf61f997a393457f1241d4df0abce19dfea4`; py's HTLC-success with our pre-signature `9ab0a717deb7a82ca1bd77aaf40a038f6867a5e063cd9e08f0e78892959bab0f`; swept `761cb5981c7c2f6daff37285096eb3e9d2e018b28b8ab7dceec03f7eff8e76f4` |
+| (e) py force closes with an HTLC we hold | commitment 1 `3a8887c20e6728343da0c4e7fb9a1d7c4797898811cdf8a37a3ef9cfb5e7f0a6`; our claim with the preimage `eb9271de01acddfee8bd381877346b538ab87f7e0f16444a5353b38224cad055` (301 vB) |
+| (e) py is stopped, we force close with an HTLC we offered | commitment 1 `3b205ccd659d22846572488a577c33632c2ca50430a677bbc9a95838644102c7`; our HTLC-timeout at its expiry (height 152) `c298ee5842b2cfc46b5b41892dab808b04874c4fd35e49570a195a2dfe87ff0b` (469 vB); its output swept `a51b5a82481cac740c73113ce1d227c60b1db6518722c42827d3a828af7b410d` |
+
+Not covered: py-pqln's HTLC-timeout against us (it needs a receiver that holds an HTLC without its preimage),
+`--pq-wallet` (P2MR-funded) opens, SHRINCSNET itself (regtest only), restarts during a round (neither side
+supports them).
+
+Besides the live runs, `PqlnVectorTests` (33 cases, in the normal `dotnet test`) rebuilds from vectors py-pqln
+itself wrote: both sides' keys and node ids from seeds, the funding tree, eight commitments with their HTLC
+transactions, fees, leaf scripts and Merkle branches, four closing transactions, the per-commitment secrets, and
+one stateful SHRINCS and one P-521 signature per side, byte for byte.
+
+## 10. Phases
 
 | Phase | State | Content |
 |---|---|---|
@@ -315,8 +517,9 @@ the seed through hashes only, never from secp256k1 scalars.
 | P1 scripts | built (NL-1433) | output, addresses, tree, control block, sighash, spend verifier |
 | P2 wallet | built as a tool (NL-1434) | spend builder, network constants, `p2mr-probe`, live proof; follow-ups NL-1436..NL-1439 |
 | P3 channel type | design (NL-1435) | §8; not scheduled |
+| py-pqln interop | built (NL-1440..NL-1442) | §9: design record, the compatible peer `tools/NLightning.Pqln`, vector tests and the regtest interop harness; follow-ups NL-1443, NL-1444 |
 
-## 10. Open questions
+## 11. Open questions
 
 1. **Which rules survive.** The network follows a sketch that is still moving. What is the trigger to re-pin and
    re-run the vectors, and who watches the branch?

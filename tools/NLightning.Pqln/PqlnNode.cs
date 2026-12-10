@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -306,7 +307,7 @@ internal sealed class PqlnNode : IAsyncDisposable
     {
         var path = Path.Combine(DataDirectory, "next_index");
         var next = File.Exists(path) ? int.Parse(File.ReadAllText(path)) : 0;
-        PqlnFiles.WriteAtomic(path, (next + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        PqlnFiles.WriteAtomic(path, (next + 1).ToString(CultureInfo.InvariantCulture));
         return next;
     }
 
@@ -349,142 +350,160 @@ internal sealed class PqlnNode : IAsyncDisposable
     /// The control surface, the methods of py-pqln's control port: getinfo, connect, open, listchannels, invoice,
     /// pay, payasync, settle, close, forceclose, cheat.
     /// </summary>
-    public async Task<JsonNode?> ControlAsync(string method, params object?[] parameters)
+    public Task<JsonNode?> ControlAsync(string method, params object?[] parameters)
     {
-        string Text(int index) => Convert.ToString(parameters[index], System.Globalization.CultureInfo.InvariantCulture)!;
-        long Number(int index) => long.Parse(Text(index), System.Globalization.CultureInfo.InvariantCulture);
-
-        switch (method)
+        var arguments = parameters.Select(p => Convert.ToString(p, CultureInfo.InvariantCulture) ?? string.Empty).ToArray();
+        return method switch
         {
-            case "getinfo":
-                return new JsonObject
-                {
-                    ["node_id"] = NodeId,
-                    ["network"] = Options.Network,
-                    ["peer_port"] = Options.PeerPort,
-                    ["height"] = await Rpc.GetBlockCountAsync(),
-                    ["peers"] = new JsonArray(_peers.Keys.Select(k => (JsonNode?)k).ToArray()),
-                    ["channels"] = _channels.Count
-                };
-            case "connect":
-            {
-                if (Text(0) is not ("127.0.0.1" or "localhost"))
-                    throw new PqlnProtocolException("the peer protocol is plain text: localhost only");
+            "getinfo" => GetInfoAsync(),
+            "connect" => ConnectAsync(arguments),
+            "open" => OpenAsync(arguments),
+            "listchannels" => ListChannelsAsync(),
+            "invoice" => Task.FromResult(Invoice(arguments)),
+            "pay" or "payasync" => PayAsync(method, arguments),
+            "settle" => SettleAsync(arguments),
+            "close" or "forceclose" or "cheat" => CloseAsync(method, arguments),
+            _ => throw new PqlnProtocolException($"unknown method {method}")
+        };
+    }
 
-                var client = new TcpClient();
-                await client.ConnectAsync(IPAddress.Loopback, (int)Number(1), _stop.Token);
-                var peer = new Peer(client);
-                _tasks.Add(RunPeerAsync(peer));
-                return new JsonObject { ["node_id"] = await peer.Ready.Task.WaitAsync(TimeSpan.FromSeconds(10)) };
-            }
-            case "open":
-            {
-                var peerId = Text(0);
-                var fundingSat = Number(1);
-                if (!_peers.ContainsKey(peerId))
-                    throw new PqlnProtocolException("peer not connected");
+    private static long Number(string[] arguments, int index) =>
+        index < arguments.Length && long.TryParse(arguments[index], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture,
+                                                  out var number)
+            ? number
+            : throw new PqlnProtocolException($"parameter {index + 1} must be a number");
 
-                var channel = new PqlnChannel(this, new PqlnChannelData
-                {
-                    ChannelId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)),
-                    PeerId = peerId,
-                    IsOpener = true,
-                    ChanIndex = NextIndex(),
-                    FundingSat = fundingSat,
-                    FeeRate = Options.FeeRate,
-                    DustLimit = DustLimit,
-                    RemoteDelay = Options.Delay
-                });
-                _channels[channel.Data.ChannelId] = channel;
-                _tasks.Add(channel.WorkerAsync(_stop.Token));
-                return await channel.RunAsync(channel.OpenAsync);
-            }
-            case "listchannels":
-            {
-                var list = new JsonArray();
-                foreach (var channel in _channels.Values)
-                    list.Add(await channel.SummaryAsync());
-                return list;
-            }
-            case "invoice":
-            {
-                var amountMsat = Number(0);
-                var hold = parameters.Length > 1 && Text(1) is "True" or "true" or "hold";
-                var preimage = RandomNumberGenerator.GetBytes(32);
-                var paymentHash = Convert.ToHexStringLower(SHA256.HashData(preimage));
-                lock (_invoiceLock)
-                    _invoices[paymentHash] = new PqlnInvoice
-                    {
-                        Preimage = Convert.ToHexStringLower(preimage),
-                        AmountMsat = amountMsat,
-                        Hold = hold
-                    };
-                SaveInvoices();
-                return new JsonObject
-                {
-                    ["invoice"] = $"pqln:{NodeId}:{amountMsat}:{paymentHash}",
-                    ["payment_hash"] = paymentHash
-                };
-            }
-            case "pay" or "payasync":
-            {
-                var parts = Text(0).Split(':');
-                if (parts.Length != 4 || parts[0] != "pqln")
-                    throw new PqlnProtocolException("not a pqln invoice");
+    private static string Text(string[] arguments, int index) =>
+        index < arguments.Length ? arguments[index] : throw new PqlnProtocolException($"parameter {index + 1} is missing");
 
-                var amountMsat = long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture);
-                var paymentHash = parts[3];
-                var channel = _channels.Values.FirstOrDefault(
-                                  c => c.Data.PeerId == parts[1] && c.Data.State == PqlnChannelStates.Normal
-                                    && (parameters.Length < 2 || c.Data.ChannelId.StartsWith(Text(1), StringComparison.Ordinal)))
-                           ?? throw new PqlnProtocolException("no NORMAL channel with the payee");
-                var payment = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _payments[paymentHash] = payment;
-                var cltv = await Rpc.GetBlockCountAsync() + CltvDelta;
-                var htlcId = await channel.RunAsync(() => channel.PayAsync(amountMsat, paymentHash, cltv));
-                if (method == "payasync")
-                    return new JsonObject
-                    {
-                        ["htlc_id"] = htlcId,
-                        ["cltv_expiry"] = cltv,
-                        ["channel_id"] = channel.Data.ChannelId
-                    };
+    private async Task<JsonNode?> GetInfoAsync() => new JsonObject
+    {
+        ["node_id"] = NodeId,
+        ["network"] = Options.Network,
+        ["peer_port"] = Options.PeerPort,
+        ["height"] = await Rpc.GetBlockCountAsync(),
+        ["peers"] = new JsonArray(_peers.Keys.Select(k => (JsonNode?)k).ToArray()),
+        ["channels"] = _channels.Count
+    };
 
-                return new JsonObject
-                {
-                    ["preimage"] = await payment.Task.WaitAsync(TimeSpan.FromMinutes(10)),
-                    ["payment_hash"] = paymentHash,
-                    ["channel_id"] = channel.Data.ChannelId
-                };
-            }
-            case "settle":
-            {
-                // Settles (or with "fail" fails) the HTLC a hold invoice is holding.
-                var invoice = FindInvoice(Text(0)) ?? throw new PqlnProtocolException("unknown invoice");
-                if (invoice.HeldChannelId is null || invoice.HeldHtlcId is null)
-                    throw new PqlnProtocolException("the invoice holds no HTLC");
+    private async Task<JsonNode?> ConnectAsync(string[] arguments)
+    {
+        if (Text(arguments, 0) is not ("127.0.0.1" or "localhost"))
+            throw new PqlnProtocolException("the peer protocol is plain text: localhost only");
 
-                var channel = _channels[invoice.HeldChannelId];
-                var fail = parameters.Length > 1 && Text(1) == "fail";
-                await channel.RunAsync(() => channel.SettleHeldAsync(invoice.HeldHtlcId.Value, fail ? null : invoice.Preimage));
-                invoice.Status = fail ? "failed" : "paid";
-                SaveInvoices();
-                return new JsonObject { ["status"] = invoice.Status };
-            }
-            case "close" or "forceclose" or "cheat":
+        var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, (int)Number(arguments, 1), _stop.Token);
+        var peer = new Peer(client);
+        _tasks.Add(RunPeerAsync(peer));
+        return new JsonObject { ["node_id"] = await peer.Ready.Task.WaitAsync(TimeSpan.FromSeconds(10)) };
+    }
+
+    private async Task<JsonNode?> OpenAsync(string[] arguments)
+    {
+        var peerId = Text(arguments, 0);
+        var fundingSat = Number(arguments, 1);
+        if (!_peers.ContainsKey(peerId))
+            throw new PqlnProtocolException("peer not connected");
+
+        var channel = new PqlnChannel(this, new PqlnChannelData
+        {
+            ChannelId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)),
+            PeerId = peerId,
+            IsOpener = true,
+            ChanIndex = NextIndex(),
+            FundingSat = fundingSat,
+            FeeRate = Options.FeeRate,
+            DustLimit = DustLimit,
+            RemoteDelay = Options.Delay
+        });
+        _channels[channel.Data.ChannelId] = channel;
+        _tasks.Add(channel.WorkerAsync(_stop.Token));
+        return await channel.RunAsync(channel.OpenAsync);
+    }
+
+    private async Task<JsonNode?> ListChannelsAsync()
+    {
+        var list = new JsonArray();
+        foreach (var channel in _channels.Values)
+            list.Add(await channel.SummaryAsync());
+
+        return list;
+    }
+
+    private JsonNode? Invoice(string[] arguments)
+    {
+        var amountMsat = Number(arguments, 0);
+        var hold = arguments.Length > 1 && arguments[1] is "True" or "true" or "hold";
+        var preimage = RandomNumberGenerator.GetBytes(32);
+        var paymentHash = Convert.ToHexStringLower(SHA256.HashData(preimage));
+        lock (_invoiceLock)
+            _invoices[paymentHash] = new PqlnInvoice
             {
-                var prefix = Text(0);
-                var channel = _channels.Values.Single(c => c.Data.ChannelId.StartsWith(prefix, StringComparison.Ordinal));
-                return method switch
-                {
-                    "close" => await channel.RunAsync(() => channel.CloseAsync(parameters.Length > 1 ? Text(1) : "pqc")),
-                    "forceclose" => await channel.RunAsync(channel.ForceCloseAsync),
-                    _ => await channel.RunAsync(() => channel.CheatAsync(Number(1)))
-                };
-            }
-            default:
-                throw new PqlnProtocolException($"unknown method {method}");
-        }
+                Preimage = Convert.ToHexStringLower(preimage),
+                AmountMsat = amountMsat,
+                Hold = hold
+            };
+
+        SaveInvoices();
+        return new JsonObject { ["invoice"] = $"pqln:{NodeId}:{amountMsat}:{paymentHash}", ["payment_hash"] = paymentHash };
+    }
+
+    private async Task<JsonNode?> PayAsync(string method, string[] arguments)
+    {
+        var parts = Text(arguments, 0).Split(':');
+        if (parts.Length != 4 || parts[0] != "pqln" || parts[3].Length != 64 || !parts[3].All(char.IsAsciiHexDigit)
+         || !long.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var amountMsat))
+            throw new PqlnProtocolException("not a pqln invoice");
+
+        var paymentHash = parts[3].ToLowerInvariant();
+        var channel = _channels.Values.FirstOrDefault(
+                          c => c.Data.PeerId == parts[1] && c.Data.State == PqlnChannelStates.Normal
+                            && (arguments.Length < 2 || c.Data.ChannelId.StartsWith(arguments[1], StringComparison.Ordinal)))
+                   ?? throw new PqlnProtocolException("no NORMAL channel with the payee");
+        var payment = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _payments[paymentHash] = payment;
+        var cltv = await Rpc.GetBlockCountAsync() + CltvDelta;
+        var htlcId = await channel.RunAsync(() => channel.PayAsync(amountMsat, paymentHash, cltv));
+        if (method == "payasync")
+            return new JsonObject { ["htlc_id"] = htlcId, ["cltv_expiry"] = cltv, ["channel_id"] = channel.Data.ChannelId };
+
+        return new JsonObject
+        {
+            ["preimage"] = await payment.Task.WaitAsync(TimeSpan.FromMinutes(10)),
+            ["payment_hash"] = paymentHash,
+            ["channel_id"] = channel.Data.ChannelId
+        };
+    }
+
+    /// <summary>Settles (or with "fail" fails) the HTLC a hold invoice is holding.</summary>
+    private async Task<JsonNode?> SettleAsync(string[] arguments)
+    {
+        var invoice = FindInvoice(Text(arguments, 0)) ?? throw new PqlnProtocolException("unknown invoice");
+        if (invoice.HeldChannelId is null || invoice.HeldHtlcId is null)
+            throw new PqlnProtocolException("the invoice holds no HTLC");
+
+        var channel = _channels[invoice.HeldChannelId];
+        var fail = arguments.Length > 1 && arguments[1] == "fail";
+        await channel.RunAsync(() => channel.SettleHeldAsync(invoice.HeldHtlcId.Value, fail ? null : invoice.Preimage));
+        invoice.Status = fail ? "failed" : "paid";
+        SaveInvoices();
+        return new JsonObject { ["status"] = invoice.Status };
+    }
+
+    private Task<JsonNode?> CloseAsync(string method, string[] arguments)
+    {
+        var prefix = Text(arguments, 0);
+        var matches = _channels.Values.Where(c => c.Data.ChannelId.StartsWith(prefix, StringComparison.Ordinal)).ToList();
+        if (matches.Count != 1)
+            throw new PqlnProtocolException("no single channel with that id");
+
+        var channel = matches[0];
+        return method switch
+        {
+            "close" => channel.RunAsync(() => channel.CloseAsync(arguments.Length > 1 ? arguments[1] : "pqc")),
+            "forceclose" => channel.RunAsync(channel.ForceCloseAsync),
+            _ => channel.RunAsync(() => channel.CheatAsync(Number(arguments, 1)))
+        };
     }
 
     /// <summary>One request per connection: <c>{"method", "params"}</c> in, <c>{"result"}</c> or <c>{"error"}</c> out.</summary>

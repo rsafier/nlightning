@@ -323,12 +323,14 @@ public class PqlnInteropTests : IClassFixture<PqlnRegtestFixture>
 
     private async Task<string> OpenFromUsAsync(long sat)
     {
+        await _net.StartAsync();
         var open = await _net.OursAsync("open", _net.PyNodeId, sat);
         return await WaitNormalAsync(open!["channel_id"]!.GetValue<string>());
     }
 
     private async Task<string> OpenFromPyAsync(long sat)
     {
+        await _net.StartAsync();
         var open = await _net.PyAsync("open", _net.Ours.NodeId, sat);
         return await WaitNormalAsync(open!["channel_id"]!.GetValue<string>());
     }

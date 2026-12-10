@@ -200,16 +200,16 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 
 | Status | critical | high | medium | low | Total |
 |---|---|---|---|---|---|
-| open | 0 | 0 | 2 | 121 | 123 |
+| open | 0 | 0 | 2 | 123 | 125 |
 | in-progress | 0 | 1 | 9 | 0 | 10 |
-| fixed | 15 | 77 | 287 | 549 | 928 |
+| fixed | 15 | 77 | 287 | 552 | 931 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **78** | **308** | **693** | **1094** |
+| **Total** | **15** | **78** | **308** | **698** | **1099** |
 
 ### Epics
 
-- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436..NL-1439)
+- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436..NL-1439; py-pqln interop NL-1440..NL-1442 fixed: an isolated experimental peer `tools/NLightning.Pqln` passes eleven regtest scenarios against the independent SHRINCS channel prototype py-pqln, follow-ups NL-1443, NL-1444)
 
 - NL-1304: Remote signing production readiness (in-progress, medium; native daemon, injected provisioning, durable signer receipts and live LND proof implemented; pinned VLS core spike; application recovery, compaction, VLS adapter and Nitro follow-ups NL-1305..NL-1308)
 
@@ -11500,6 +11500,7 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
   - P2: wallet spend builder, the network definition and the console wallet with a live send and receive NL-1434.
   - P3: an experimental channel type, design only NL-1435.
   - Follow-ups: P-521 arithmetic NL-1436, a cached SHRINCS signer NL-1437, the database counter store NL-1438, a daemon preset and NBitcoin witness v2 NL-1439.
+  - py-pqln interop (plan §9): the design record NL-1440, the compatible peer NL-1441, the regtest harness and scenarios NL-1442; its gaps NL-1443 and what it teaches the channel design NL-1444.
 
 ### NL-1431 P-521 Schnorr signatures (BIP 340 over secp521r1 with SHA-512 tagged hashes)
 - **Status:** fixed (4b3ce121)
@@ -11572,3 +11573,43 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Location:** `src/NLightning.Domain/Protocol/Constants/ShrincsNetConstants.cs`, `src/NLightning.Daemon/Extensions/NodeConfigurationExtensions.cs`
 - **Evidence:** `ShrincsNetConstants.Register` exists and is refused unless experimental features are allowed, but only the tool calls it: the daemon has no `--network shrincsnet` preset (it would run there as on any custom signet, with the fork's bitcoind and secp256k1 outputs). `BitcoinAddress.Create` throws on `tb1z` and `Script.GetDestinationAddress` returns null for a P2MR script, so `withdraw` and every address parser of the node refuse P2MR destinations.
 - **Fix sketch:** a preset like Mutinynet's gated on `Features:AllowExperimentalFeatures`; route address parsing through one helper that tries `P2mrAddress` on experimental networks.
+
+### NL-1440 py-pqln: the protocol, scripts, transactions and key handling of an independent SHRINCS channel prototype, recorded
+- **Status:** fixed (this commit)
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `docs/agents/P2MR_PQC_PLAN.md` §9
+- **Evidence:** `ZeusLN/py-pqln` at `d5737a3` is a working Poon-Dryja channel signed with SHRINCS over P2MR (JSON lines over TCP, not BOLT). All of it was read as data. §9 records its messages and round order, key derivation, every script tree and transaction template, its counter handling, where it differs from the P3 sketch of §8, and what a BOLT extension would keep or change. Its own e2e passes here on a native build of the fork's bitcoind.
+- **Fix sketch:** done. It is now the concrete reference for NL-1435.
+
+### NL-1441 An isolated experimental peer compatible with py-pqln
+- **Status:** fixed (d9283f4d)
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `tools/NLightning.Pqln/`
+- **Evidence:** A console node over the experimental library only (no reference to the node's channel, wallet or persistence code): the JSON-line peer protocol on localhost, py-pqln's control methods, opens as funder and fundee, add/fulfill/fail, `commitment_signed`/`revoke_and_ack` rounds, cooperative close through the SHRINCS or the P-521 leaf, force close with sweeps, the penalty on a revoked commitment, HTLC-success, HTLC-timeout and preimage claims. Every SHRINCS signature claims its one-time counter in `FileShrincsCounterStore` first; every transaction is checked with `P2mrSpendVerifier` (which learned `OP_SIZE`, `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`) before it is broadcast. `PqlnVectorTests` (33 cases) rebuild keys, trees, commitments, HTLC and closing transactions and signatures byte for byte from vectors py-pqln itself wrote.
+- **Fix sketch:** done; gaps in NL-1443.
+
+### NL-1442 Interop harness and scenarios against a real py-pqln node on a P2MR regtest
+- **Status:** fixed (d9283f4d, script and vectors in this commit)
+- **Severity:** low
+- **Kind:** test
+- **Location:** `test/NLightning.Pqln.Tests/Interop/`, `scripts/run-pqln-interop.sh`
+- **Evidence:** Eleven Explicit tests (`Category=Pqln`), green three runs in a row in about two minutes: we open / py opens with payments both ways and cooperative closes (SHRINCS leaf from either side, P-521 leaf); force close by each side with both sweeps; py's revoked commitment and our penalty, and ours and py's penalty; a held HTLC through our HTLC-success, through py's HTLC-success that we pre-signed, through our preimage claim on py's commitment, and our HTLC-timeout with py stopped. Txids in the plan §9.8. The script fetches py-pqln and the fork at pinned commits and builds bitcoind natively once; no Docker, no cluster.
+- **Fix sketch:** done. Not covered: py-pqln's HTLC-timeout against us, P2MR-funded opens, SHRINCSNET itself.
+
+### NL-1443 The py-pqln compatible peer has the prototype's gaps: no reestablish, no P2MR-funded open, no second-stage penalty
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `tools/NLightning.Pqln/PqlnChannel.cs`, `tools/NLightning.Pqln/PqlnNode.cs`
+- **Evidence:** As in py-pqln: a restart or a disconnection during an update round loses the channel; proposals that cross fail the round; funding comes from bitcoind's wallet only (py-pqln's `--pq-wallet` mode is not implemented, although `P2mrSpendBuilder` could fund it); the penalty sweeps the revoked commitment's own outputs, not the output of a revoked HTLC transaction that confirmed first; the counter file is not fsynced at directory level. It is a test peer for regtest and SHRINCSNET test coins.
+- **Fix sketch:** only what further interop needs (a P2MR-funded open, a SHRINCSNET run); the rest belongs to the real channel type (NL-1435), not to this tool.
+
+### NL-1444 What py-pqln teaches the P2MR channel design: key budget, per-HTLC signatures, fixed fees
+- **Status:** open
+- **Severity:** low
+- **Kind:** gap
+- **Location:** `docs/agents/P2MR_PQC_PLAN.md` §9.6, §9.7
+- **Evidence:** Measured on the working prototype: a depth-8 funding key ends a channel after about 125 payments; pre-signed HTLC transactions cost one more one-time signature per HTLC per commitment and cap a 65,535-byte `commitment_signed` at about 97 HTLCs; fees fixed at the open need constant-size signatures, which balanced trees give; neither implementation penalizes the outputs of a revoked HTLC transaction; there is no reserve, HTLC limit or recovery after a restart.
+- **Fix sketch:** fold into NL-1435 when it is scheduled: decide the key budget and re-key rule, whether HTLC transactions stay, anchors or zero-fee v3 commitments, and the second-stage penalty.

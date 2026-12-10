@@ -27,6 +27,7 @@ public sealed class PqlnRegtestFixture : IAsyncLifetime
     private readonly List<Process> _processes = [];
     private readonly StringBuilder _ourLog = new();
     private Process? _py;
+    private Task? _started;
     private string _bitcoinDev = string.Empty;
     private string _pyPqln = string.Empty;
     private BitcoinRpc? _miner;
@@ -38,7 +39,13 @@ public sealed class PqlnRegtestFixture : IAsyncLifetime
     internal BitcoinRpc Rpc { get; private set; } = null!;
     public string PyNodeId { get; private set; } = string.Empty;
 
-    public async ValueTask InitializeAsync()
+    /// <summary>Nothing: an Explicit test that does not run must not need bitcoind. See <see cref="StartAsync"/>.</summary>
+    public ValueTask InitializeAsync() => ValueTask.CompletedTask;
+
+    /// <summary>Starts the network at the first call; every test begins with it.</summary>
+    public Task StartAsync() => _started ??= StartOnceAsync();
+
+    private async Task StartOnceAsync()
     {
         _bitcoinDev = Environment.GetEnvironmentVariable("PQLN_BITCOIN_DEV")
                    ?? throw new InvalidOperationException("Set PQLN_BITCOIN_DEV (scripts/run-pqln-interop.sh does)");
@@ -99,6 +106,8 @@ public sealed class PqlnRegtestFixture : IAsyncLifetime
 
     public async ValueTask DisposeAsync()
     {
+        if (_started is null)
+            return;
         if (Ours is not null)
             await Ours.DisposeAsync();
 

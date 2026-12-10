@@ -18,20 +18,41 @@ internal static class Program
                 string Value() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
                 switch (args[i])
                 {
-                    case "--datadir": options.DataDirectory = Value(); break;
-                    case "--network": options.Network = Value(); break;
-                    case "--bitcoin-datadir": options.BitcoinDataDirectory = Value(); break;
-                    case "--rpcport": options.RpcPort = int.Parse(Value(), CultureInfo.InvariantCulture); break;
-                    case "--wallet": options.Wallet = Value(); break;
-                    case "--peer-port": options.PeerPort = int.Parse(Value(), CultureInfo.InvariantCulture); break;
-                    case "--control-port": options.ControlPort = int.Parse(Value(), CultureInfo.InvariantCulture); break;
-                    case "--feerate": options.FeeRate = int.Parse(Value(), CultureInfo.InvariantCulture); break;
-                    case "--delay": options.Delay = int.Parse(Value(), CultureInfo.InvariantCulture); break;
-                    case "--min-depth": options.MinDepth = int.Parse(Value(), CultureInfo.InvariantCulture); break;
+                    case "--datadir":
+                        options.DataDirectory = Value();
+                        break;
+                    case "--network":
+                        options.Network = Value();
+                        break;
+                    case "--bitcoin-datadir":
+                        options.BitcoinDataDirectory = Value();
+                        break;
+                    case "--rpcport":
+                        options.RpcPort = int.Parse(Value(), CultureInfo.InvariantCulture);
+                        break;
+                    case "--wallet":
+                        options.Wallet = Value();
+                        break;
+                    case "--peer-port":
+                        options.PeerPort = int.Parse(Value(), CultureInfo.InvariantCulture);
+                        break;
+                    case "--control-port":
+                        options.ControlPort = int.Parse(Value(), CultureInfo.InvariantCulture);
+                        break;
+                    case "--feerate":
+                        options.FeeRate = int.Parse(Value(), CultureInfo.InvariantCulture);
+                        break;
+                    case "--delay":
+                        options.Delay = int.Parse(Value(), CultureInfo.InvariantCulture);
+                        break;
+                    case "--min-depth":
+                        options.MinDepth = int.Parse(Value(), CultureInfo.InvariantCulture);
+                        break;
                     case "--poll":
                         options.Poll = TimeSpan.FromSeconds(double.Parse(Value(), CultureInfo.InvariantCulture));
                         break;
-                    default: throw new ArgumentException($"Unknown option {args[i]}");
+                    default:
+                        throw new ArgumentException($"Unknown option {args[i]}");
                 }
             }
 
