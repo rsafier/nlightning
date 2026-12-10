@@ -533,10 +533,11 @@ public class PeerStorageServiceTests
     public async Task Given_ARestartWithFewerChannels_When_ThePeersCopyNamesALostChannel_Then_NoBackupReplacesIt()
     {
         // Arrange: the peer keeps our backup naming two channels; we restarted from an older database that lost one
+        var shrincs = new Mock<Domain.Crypto.Interfaces.IShrincsRestoreGuard>();
         using var context = new PeerStorageTestContext(options: new PeerStorageOptions
         {
             RetrievalWait = TimeSpan.FromSeconds(30)
-        });
+        }, shrincsRestoreGuard: shrincs.Object);
         var peer = new FakeGossipPeer(36);
         context.AddChannel(peer.PeerPubKey);
         var lost = context.AddChannel(new FakeGossipPeer(37).PeerPubKey);
@@ -567,6 +568,11 @@ public class PeerStorageServiceTests
         Assert.Equal(lost.ChannelId, Assert.Single(retrieval.UnknownChannels).ChannelId);
         Assert.True(await peer.NothingSentWithinAsync(s_quiet));
         Assert.True(await another.NothingSentWithinAsync(s_quiet));
+
+        // NL-1438: an older database cannot be trusted with one-time counters either
+        shrincs.Verify(s => s.MarkAllStatelessOnlyAsync(
+                           Application.Channels.Backup.ShrincsRestoreReasons.PeerStorageAhead,
+                           It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

@@ -85,7 +85,9 @@ public static class ChannelBackupServiceCollectionExtensions
                                                              peerStorage: () => sp.GetService<IPeerStorageService>(),
                                                              keyIndexGate: sp.GetService<IChannelKeyIndexGate>(),
                                                              pendingKeyIndexSources:
-                                                             sp.GetServices<IPendingChannelKeyIndexSource>()));
+                                                             sp.GetServices<IPendingChannelKeyIndexSource>(),
+                                                             shrincsRestoreGuard:
+                                                             sp.GetService<Domain.Crypto.Interfaces.IShrincsRestoreGuard>()));
         services.TryAddSingleton<IFundingSpendLocator>(sp => sp.GetService<IBitcoinChainService>() is { } chain
                                                                  ? new ChainFundingSpendLocator(
                                                                      chain,

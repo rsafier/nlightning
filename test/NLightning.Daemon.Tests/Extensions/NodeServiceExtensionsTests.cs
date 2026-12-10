@@ -196,6 +196,45 @@ public class NodeServiceExtensionsTests
         Assert.Single(services, d => d.ServiceType == typeof(IQuiescenceService));
     }
 
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData("Database", null, false)]
+    [InlineData(null, "true", false)]
+    [InlineData("Database", "true", true)]
+    public async Task Given_NodeServices_When_Composed_Then_TheShrincsCounterStoreIsTheGatedDatabaseStore(
+        string? counterStore, string? experimental, bool enabled)
+    {
+        // Arrange - NL-1438: the node's SHRINCS service signs statefully only through its database, and only with
+        // Shrincs:CounterStore=Database behind the experimental feature gate
+        var extra = new List<(string, string)>();
+        if (counterStore is not null)
+            extra.Add(("Shrincs:CounterStore", counterStore));
+        if (experimental is not null)
+            extra.Add(("Node:Features:AllowExperimentalFeatures", experimental));
+        var services = new ServiceCollection();
+        services.AddNltgNodeServices(BuildConfiguration([.. extra]), NodeSigningIdentityFixture.CreateSecureKeyManager());
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+
+        // Act
+        var store = provider.GetRequiredService<Domain.Crypto.Interfaces.IShrincsCounterStore>();
+        var shrincs = provider.GetRequiredService<Domain.Crypto.Interfaces.IShrincsService>();
+        var (secretKey, _) = shrincs.GenerateKey(new byte[48], Domain.Crypto.Models.ShrincsStructure.Balanced(1));
+
+        // Assert: one store, the database one, and it is also the restore guard; closed, it refuses before any
+        // database call
+        var database = Assert.IsType<Infrastructure.Repositories.Database.Crypto.ShrincsCounterDbStore>(store);
+        Assert.Same(database, provider.GetRequiredService<Domain.Crypto.Interfaces.IShrincsRestoreGuard>());
+        Assert.Equal(enabled, database.IsEnabled);
+        if (!enabled)
+        {
+            await Assert.ThrowsAsync<Domain.Exceptions.ShrincsStateException>(
+                () => shrincs.RegisterKeyAsync(secretKey, TestContext.Current.CancellationToken));
+            await Assert.ThrowsAsync<Domain.Exceptions.ShrincsStateException>(
+                () => shrincs.SignStatefulAsync(secretKey, new byte[] { 1 }, default,
+                                                cancellationToken: TestContext.Current.CancellationToken));
+        }
+    }
+
     [Fact]
     public async Task Given_NodeServices_When_Composed_Then_OneChannelKeyIndexGateHoldsTheSignerAndOpenHold()
     {

@@ -18,6 +18,7 @@ using Domain.Channels.Splicing;
 using Domain.Channels.Splicing.Enums;
 using Domain.Channels.ValueObjects;
 using Domain.Crypto.Hashes;
+using Domain.Crypto.Interfaces;
 using Domain.Crypto.ValueObjects;
 using Domain.Money;
 using Domain.Node.Interfaces;
@@ -138,6 +139,7 @@ public sealed class ChannelRestoreService : IChannelRestoreService, IDisposable
     private readonly ConcurrentDictionary<ChannelId, SpliceWait> _spliceWaits = new();
     private readonly IBlockchainMonitor? _blockchainMonitor;
     private readonly Func<IPeerStorageService?>? _peerStorage;
+    private readonly IShrincsRestoreGuard? _shrincsRestoreGuard;
     private readonly Lock _spliceWaitGate = new();
     private readonly TimeProvider _timeProvider;
     private Task? _resume;
@@ -183,8 +185,10 @@ public sealed class ChannelRestoreService : IChannelRestoreService, IDisposable
                                  TimeProvider? timeProvider = null,
                                  Func<IPeerStorageService?>? peerStorage = null,
                                  IChannelKeyIndexGate? keyIndexGate = null,
-                                 IEnumerable<IPendingChannelKeyIndexSource>? pendingKeyIndexSources = null)
+                                 IEnumerable<IPendingChannelKeyIndexSource>? pendingKeyIndexSources = null,
+                                 IShrincsRestoreGuard? shrincsRestoreGuard = null)
     {
+        _shrincsRestoreGuard = shrincsRestoreGuard;
         _keyIndexGate = keyIndexGate;
         _pendingKeyIndexSources = pendingKeyIndexSources?.ToList() ?? [];
         _peerStorage = peerStorage;
@@ -371,6 +375,7 @@ public sealed class ChannelRestoreService : IChannelRestoreService, IDisposable
 
                 // Fails closed: nothing is written when the raise fails
                 raised = await ReserveKeyIndexesAsync(plan, cancellationToken);
+                await MarkShrincsKeysStatelessOnlyAsync(plan, cancellationToken);
                 plan = await FindSharedKeyIndexesAsync(plan, cancellationToken);
             }
 
@@ -483,6 +488,36 @@ public sealed class ChannelRestoreService : IChannelRestoreService, IDisposable
                 $"[{ChannelKeyIndexHold.RequirementId}] Could not reserve the backup's channel key indexes (up to "
               + $"{highest}) in the database and the key manager: {e.Message}. Nothing was restored; fix the cause "
               + "(a node write fence, a database or key file error) and run restorechanbackup again", e);
+        }
+    }
+
+    /// <summary>
+    /// A restore that brings channels back means this database does not hold the node's whole history: the one-time
+    /// counters of every SHRINCS key it knows are no longer trusted, and the keys are marked stateless-only before
+    /// anything is restored (NL-1438). Fails closed like the key index raise: nothing is written when the mark
+    /// cannot be committed.
+    /// </summary>
+    /// <exception cref="ChannelBackupException">The mark failed or was fenced.</exception>
+    private async Task MarkShrincsKeysStatelessOnlyAsync(IReadOnlyList<ChannelRestorePlanItem> plan,
+                                                         CancellationToken cancellationToken)
+    {
+        if (_shrincsRestoreGuard is null || plan.All(i => i.Action != ChannelRestoreAction.Restore))
+            return;
+
+        try
+        {
+            var marked = await _shrincsRestoreGuard.MarkAllStatelessOnlyAsync(ShrincsRestoreReasons.ChannelBackupRestore,
+                                                                              cancellationToken);
+            if (marked > 0)
+                _logger.LogWarning("{Count} SHRINCS key(s) are stateless-only from now on: a channel backup is being "
+                                 + "restored, so their one-time counters are not trusted", marked);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _logger.LogError(e, "Could not mark the SHRINCS keys stateless-only; nothing was restored");
+            throw new ChannelBackupException(
+                $"Could not mark the SHRINCS keys of this database stateless-only: {e.Message}. Nothing was restored; "
+              + "fix the cause (a node write fence, a database error) and run restorechanbackup again", e);
         }
     }
 

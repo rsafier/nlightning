@@ -6,12 +6,14 @@ using Microsoft.Extensions.Options;
 namespace NLightning.Infrastructure.Repositories;
 
 using Database.Channel;
+using Database.Crypto;
 using Database.Node;
 using Database.Payment;
 using Domain.Accounting.Services;
 using Domain.Bitcoin.Interfaces;
 using Domain.Channels.Interfaces;
 using Domain.Crypto.Hashes;
+using Domain.Crypto.Interfaces;
 using Domain.Node.Fencing;
 using Domain.Node.Options;
 using Domain.Payments.Interfaces;
@@ -72,6 +74,15 @@ public static class DependencyInjection
 
         // The channel key index high-water mark (NL-1388): the local signer claims every new index here first
         services.AddSingleton<IChannelKeyIndexStore, ChannelKeyIndexStore>();
+
+        // The one-time counters of SHRINCS keys (NL-1438, experimental): the database store replaces the refusing
+        // default of AddP2mrServices, and hands out counters only when the Shrincs options and the experimental
+        // feature gate allow it; the restore guard marks keys stateless-only whatever the gate says
+        services.TryAddSingleton<ShrincsCounterDbStore>();
+        services.Replace(ServiceDescriptor.Singleton<IShrincsCounterStore>(
+                             sp => sp.GetRequiredService<ShrincsCounterDbStore>()));
+        services.Replace(ServiceDescriptor.Singleton<IShrincsRestoreGuard>(
+                             sp => sp.GetRequiredService<ShrincsCounterDbStore>()));
 
         // Register memory repositories
         services.AddSingleton<IChannelMemoryRepository, ChannelMemoryRepository>();

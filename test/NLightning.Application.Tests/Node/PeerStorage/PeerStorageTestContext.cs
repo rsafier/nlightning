@@ -39,7 +39,8 @@ internal sealed class PeerStorageTestContext : IDisposable
     public PeerStorageTestContext(byte nodeSeed = 1, FeatureSupport offerStorage = FeatureSupport.Optional,
                                   PeerStorageOptions? options = null, InMemoryPeerStorageDbRepository? store = null,
                                   InMemoryPeerStorageRetrievalDbRepository? retrievals = null,
-                                  INodeWriteFence? writeFence = null)
+                                  INodeWriteFence? writeFence = null,
+                                  Domain.Crypto.Interfaces.IShrincsRestoreGuard? shrincsRestoreGuard = null)
     {
         Store = store ?? new InMemoryPeerStorageDbRepository();
         Retrievals = retrievals ?? new InMemoryPeerStorageRetrievalDbRepository();
@@ -85,7 +86,7 @@ internal sealed class PeerStorageTestContext : IDisposable
                                          _channelMemory.Object, Options.Create(nodeOptions),
                                          NullLogger<PeerStorageService>.Instance,
                                          Options.Create(options ?? new PeerStorageOptions { RetrievalWait = TimeSpan.Zero }),
-                                         Time, writeFence);
+                                         Time, writeFence, shrincsRestoreGuard);
     }
 
     public ManualTimeProvider Time { get; } = new();

@@ -511,5 +511,10 @@ public class ChannelReestablishMessageHandler : IChannelMessageHandler<ChannelRe
 
         // The signer refuses every signature for this channel from now on, broadcast included (I12)
         _lightningSigner.MarkDataLoss(channel.ChannelId);
+
+        // A database older than the peer's state: the one-time counters of its SHRINCS keys are not trusted (NL-1438)
+        await Backup.ShrincsRestoreReasons.MarkAllAsync(
+            _serviceProvider?.GetService(typeof(Domain.Crypto.Interfaces.IShrincsRestoreGuard))
+                as Domain.Crypto.Interfaces.IShrincsRestoreGuard, Backup.ShrincsRestoreReasons.DataLoss, _logger);
     }
 }

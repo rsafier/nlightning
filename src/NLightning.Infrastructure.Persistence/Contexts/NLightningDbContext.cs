@@ -6,6 +6,7 @@ using Entities.Accounting;
 using Entities.Bitcoin;
 using Entities.Cashu;
 using Entities.Channel;
+using Entities.Crypto;
 using Entities.Gossip;
 using Entities.LiquidityAds;
 using Entities.Node;
@@ -15,6 +16,7 @@ using EntityConfiguration.Accounting;
 using EntityConfiguration.Bitcoin;
 using EntityConfiguration.Cashu;
 using EntityConfiguration.Channel;
+using EntityConfiguration.Crypto;
 using EntityConfiguration.Gossip;
 using EntityConfiguration.LiquidityAds;
 using EntityConfiguration.Node;
@@ -63,6 +65,10 @@ public class NLightningDbContext : DbContext
     public DbSet<ChannelSignerGuardEntity> ChannelSignerGuards { get; set; }
     public DbSet<ChannelSignerBroadcastSessionEntity> ChannelSignerBroadcastSessions { get; set; }
     public DbSet<ChannelKeyIndexHighWaterEntity> ChannelKeyIndexHighWater { get; set; }
+
+    // The one-time counters of SHRINCS keys (NL-1438, experimental)
+    public DbSet<ShrincsCounterEntity> ShrincsCounters { get; set; }
+    public DbSet<ShrincsCounterClaimEntity> ShrincsCounterClaims { get; set; }
     public DbSet<ChannelPolicyEntity> ChannelPolicies { get; set; }
 
     // On-chain resolution DbSets
@@ -165,6 +171,7 @@ public class NLightningDbContext : DbContext
         modelBuilder.ConfigureChannelSignerGuardEntity(_databaseType);
         modelBuilder.ConfigureChannelSignerBroadcastSessionEntity(_databaseType);
         modelBuilder.ConfigureChannelKeyIndexHighWaterEntity();
+        modelBuilder.ConfigureShrincsCounterEntities(_databaseType);
         modelBuilder.ConfigureChannelPolicyEntity(_databaseType);
 
         // On-chain resolution entities
