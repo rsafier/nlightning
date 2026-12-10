@@ -6,16 +6,23 @@ namespace NLightning.Domain.Onchain.P2mr;
 /// <c>(leaf_version | 1) || Merkle branch</c>.
 /// </summary>
 /// <remarks>
-/// A tree of a single leaf is refused: its control block has no branch node, and consensus accepts such a spend
-/// without running the script (anyone can spend, reserved for later soft forks).
+/// The constructor refuses what would make the output anyone-can-spend: a tree of a single leaf (its control block
+/// has no branch node, and consensus accepts such a spend without running the script), and any leaf that does not
+/// pass <see cref="P2mrLeafPolicy"/> (an undefined leaf version, <c>OP_SUCCESSx</c>, an unknown key type).
 /// </remarks>
 public sealed class P2mrScriptTree
 {
     private readonly List<(P2mrTreeNode Leaf, byte[] Branch)> _leaves = [];
 
     /// <summary>The tree under <paramref name="root"/>.</summary>
-    /// <exception cref="ArgumentException">The root is a leaf, or a leaf is deeper than 128.</exception>
-    public P2mrScriptTree(P2mrTreeNode root)
+    /// <exception cref="ArgumentException">
+    /// The root is a leaf, a leaf is deeper than 128, or a leaf does not pass <see cref="P2mrLeafPolicy"/>.
+    /// </exception>
+    public P2mrScriptTree(P2mrTreeNode root) : this(root, false)
+    {
+    }
+
+    private P2mrScriptTree(P2mrTreeNode root, bool allowUnsafeLeaves)
     {
         ArgumentNullException.ThrowIfNull(root);
         if (root.IsLeaf)
@@ -24,7 +31,21 @@ public sealed class P2mrScriptTree
 
         Root = root;
         Collect(root, []);
+        if (allowUnsafeLeaves)
+            return;
+
+        foreach (var (leaf, _) in _leaves)
+        {
+            if (P2mrLeafPolicy.Check(leaf.LeafVersion, leaf.Script) is { } error)
+                throw new ArgumentException($"Unsafe P2MR leaf: {error}", nameof(root));
+        }
     }
+
+    /// <summary>
+    /// A tree whose leaves are <b>not</b> checked against <see cref="P2mrLeafPolicy"/>: for tests and for rebuilding
+    /// a tree that already exists on chain. Never build a new output with it.
+    /// </summary>
+    public static P2mrScriptTree UnsafeWithUncheckedLeaves(P2mrTreeNode root) => new(root, true);
 
     /// <summary>
     /// A tree over <paramref name="leaves"/> in the given order, as balanced as their number allows (adjacent pairs

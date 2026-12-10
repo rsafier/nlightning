@@ -59,42 +59,112 @@ public sealed class P2mrSpendBuilder
     /// <param name="coins">The outputs to spend, all of them.</param>
     /// <param name="payments">The outputs to create; the rest, less the fee, returns to the tree.</param>
     /// <param name="feeRateSatPerVb">The fee rate.</param>
-    /// <param name="counterStore">The durable SHRINCS counter store: one counter per input is claimed.</param>
     /// <param name="exhaustionPolicy">What to do when the key has no stateful counter left.</param>
     /// <param name="cancellationToken">Ends the wait for the counter store.</param>
+    /// <remarks>
+    /// Each input claims one one-time counter in the store bound to the SHRINCS service, and nothing is claimed
+    /// until everything else is known to be fine: the leaf, the funds, and that the key has a counter for every
+    /// input. A transaction the network then refuses has still spent its counters: that cannot be avoided. <b>Keep
+    /// the returned transaction and send those bytes again</b> to rebroadcast: building again budgets the fee for
+    /// the next counters, which is another transaction and takes new counters. (Signing the very same signature
+    /// message again does return the same signature and counter: the claim is recorded with the message's digest.)
+    /// </remarks>
     /// <exception cref="InvalidOperationException">Not enough funds, or the signed spend does not verify.</exception>
+    /// <exception cref="Domain.Exceptions.ShrincsStateException">
+    /// The key has no counter state, or too few counters left under <see cref="ShrincsExhaustionPolicy.Fail"/>.
+    /// </exception>
     public async Task<P2mrSpendResult> BuildPqcAsync(P2mrScriptTree tree, P2mrPqcSigningKey key,
                                                      IReadOnlyList<P2mrCoin> coins,
                                                      IReadOnlyList<P2mrPayment> payments, decimal feeRateSatPerVb,
-                                                     IShrincsCounterStore counterStore,
                                                      ShrincsExhaustionPolicy exhaustionPolicy =
                                                          ShrincsExhaustionPolicy.Fail,
                                                      CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(counterStore);
-        var leaf = FindLeaf(tree, P2mrConstants.LeafVersionPqc, _signer.GetPublicKey(key));
-
-        // A fee needs the signature sizes before signing, and they depend on the counters: peek them. A concurrent
-        // claim only makes a signature a few bytes larger than budgeted.
-        var structure = _shrincs.GetStructure(key.ShrincsSecretKey);
-        var next = await counterStore.PeekNextAsync(_shrincs.GetPublicKey(key.ShrincsSecretKey), cancellationToken)
-                                     .ConfigureAwait(false);
-        var eccSize = (key.Secp256K1SecretKey is null ? 0 : P2mrConstants.Secp256K1SignatureLen)
-                    + (key.P521SecretKey is null ? 0 : P2mrConstants.P521SignatureLen);
-        var sizes = Enumerable.Range(0, coins.Count)
-                              .Select(i => eccSize + structure.SignatureLen(next + (ulong)i) + 1).ToList();
-
-        var (transaction, spent, change) = Prepare(tree, leaf, coins, payments, feeRateSatPerVb, sizes);
+        var (transaction, spent, change, leaf) = await PreparePqcAsync(tree, key, coins, payments, feeRateSatPerVb,
+                                                                      exhaustionPolicy, cancellationToken)
+                                                    .ConfigureAwait(false);
         var control = tree.GetControlBlock(leaf);
         for (var i = 0; i < transaction.Inputs.Count; i++)
         {
             var sighash = P2mrSignatureHash.Compute(transaction, i, spent, SighashAll, leaf.Hash, key.KeyType)!;
-            var signature = await _signer.SignPqcAsync(key, sighash, SighashAll, counterStore, exhaustionPolicy,
-                                                       cancellationToken).ConfigureAwait(false);
+            var signature = await _signer.SignPqcAsync(key, sighash, SighashAll, exhaustionPolicy, cancellationToken)
+                                         .ConfigureAwait(false);
             transaction.Inputs[i].WitScript = new WitScript(new[] { signature, leaf.Script!, control }, true);
         }
 
         return Finish(transaction, spent, change, eccDisabled: false);
+    }
+
+    /// <summary>
+    /// Spends <paramref name="coins"/> through a PQC leaf with <b>stateless</b> SHRINCS signatures (5,777 bytes
+    /// each): no counter is read or claimed. The explicit choice when the key's one-time state is used up, lost or
+    /// in doubt (a restored wallet, a missing journal).
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Not enough funds, or the signed spend does not verify.</exception>
+    public P2mrSpendResult BuildPqcStateless(P2mrScriptTree tree, P2mrPqcSigningKey key, IReadOnlyList<P2mrCoin> coins,
+                                             IReadOnlyList<P2mrPayment> payments, decimal feeRateSatPerVb)
+    {
+        ArgumentNullException.ThrowIfNull(coins);
+        var leaf = FindLeaf(tree, P2mrConstants.LeafVersionPqc, _signer.GetPublicKey(key));
+        var size = (key.GetSecp256K1SecretKey() is null ? 0 : P2mrConstants.Secp256K1SignatureLen)
+                 + (key.GetP521SecretKey() is null ? 0 : P2mrConstants.P521SignatureLen)
+                 + Domain.Crypto.Constants.ShrincsConstants.StatelessSignatureLen + 1;
+        var (transaction, spent, change) = Prepare(tree, leaf, coins, payments, feeRateSatPerVb,
+                                                   Enumerable.Repeat(size, coins.Count).ToList());
+        var control = tree.GetControlBlock(leaf);
+        for (var i = 0; i < transaction.Inputs.Count; i++)
+        {
+            var sighash = P2mrSignatureHash.Compute(transaction, i, spent, SighashAll, leaf.Hash, key.KeyType)!;
+            var signature = _signer.SignPqcStateless(key, sighash, SighashAll);
+            transaction.Inputs[i].WitScript = new WitScript(new[] { signature, leaf.Script!, control }, true);
+        }
+
+        return Finish(transaction, spent, change, eccDisabled: false);
+    }
+
+    /// <summary>
+    /// What <see cref="BuildPqcAsync"/> would build, without signing and <b>without claiming any counter</b>: the
+    /// size, fee and change with signatures of the budgeted sizes. The transaction in the result is unsigned
+    /// (placeholder signatures) and its id is the real one.
+    /// </summary>
+    public async Task<P2mrSpendResult> EstimatePqcAsync(P2mrScriptTree tree, P2mrPqcSigningKey key,
+                                                        IReadOnlyList<P2mrCoin> coins,
+                                                        IReadOnlyList<P2mrPayment> payments, decimal feeRateSatPerVb,
+                                                        ShrincsExhaustionPolicy exhaustionPolicy =
+                                                            ShrincsExhaustionPolicy.Fail,
+                                                        CancellationToken cancellationToken = default)
+    {
+        var (transaction, spent, change, _) = await PreparePqcAsync(tree, key, coins, payments, feeRateSatPerVb,
+                                                                   exhaustionPolicy, cancellationToken)
+                                                 .ConfigureAwait(false);
+        return Result(transaction, spent, change);
+    }
+
+    /// <summary>Everything before the first claim: the leaf, the counters left, the fee and the funds.</summary>
+    private async Task<(Transaction Transaction, TxOut[] Spent, long Change, P2mrTreeNode Leaf)> PreparePqcAsync(
+        P2mrScriptTree tree, P2mrPqcSigningKey key, IReadOnlyList<P2mrCoin> coins, IReadOnlyList<P2mrPayment> payments,
+        decimal feeRateSatPerVb, ShrincsExhaustionPolicy exhaustionPolicy, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(coins);
+        var leaf = FindLeaf(tree, P2mrConstants.LeafVersionPqc, _signer.GetPublicKey(key));
+
+        // A fee needs the signature sizes before signing, and they depend on the counters: peek them. A concurrent
+        // claim only makes a signature a few bytes larger than budgeted.
+        var structure = _shrincs.GetStructure(key.GetShrincsSecretKey());
+        var next = await _shrincs.PeekNextCounterAsync(key.GetShrincsSecretKey(), cancellationToken)
+                                 .ConfigureAwait(false);
+        var capacity = structure.Capacity ?? ulong.MaxValue;
+        if (exhaustionPolicy == ShrincsExhaustionPolicy.Fail && next + (ulong)coins.Count > capacity)
+            throw new Domain.Exceptions.ShrincsStateException(
+                $"The SHRINCS key has {capacity - Math.Min(next, capacity)} one-time signatures left and the spend has "
+              + $"{coins.Count} inputs: nothing was signed");
+
+        var eccSize = (key.GetSecp256K1SecretKey() is null ? 0 : P2mrConstants.Secp256K1SignatureLen)
+                    + (key.GetP521SecretKey() is null ? 0 : P2mrConstants.P521SignatureLen);
+        var sizes = Enumerable.Range(0, coins.Count)
+                              .Select(i => eccSize + structure.SignatureLen(next + (ulong)i) + 1).ToList();
+        var (transaction, spent, change) = Prepare(tree, leaf, coins, payments, feeRateSatPerVb, sizes);
+        return (transaction, spent, change, leaf);
     }
 
     /// <summary>Spends <paramref name="coins"/> through an ECC leaf (a 66-byte or 98-byte key).</summary>
@@ -113,7 +183,7 @@ public sealed class P2mrSpendBuilder
             throw new InvalidOperationException("The Tripwire is tripped: spends through the ECC leaf version are invalid");
 
         var leaf = FindLeaf(tree, P2mrConstants.LeafVersionEcc, _signer.GetPublicKey(key));
-        var size = (key.Secp256K1SecretKey is null ? 0 : P2mrConstants.Secp256K1SignatureLen)
+        var size = (key.GetSecp256K1SecretKey() is null ? 0 : P2mrConstants.Secp256K1SignatureLen)
                  + P2mrConstants.P521SignatureLen + 1;
         var (transaction, spent, change) = Prepare(tree, leaf, coins, payments, feeRateSatPerVb,
                                                    Enumerable.Repeat(size, coins.Count).ToList());
@@ -206,6 +276,11 @@ public sealed class P2mrSpendBuilder
                 throw new InvalidOperationException($"The signed P2MR spend does not verify: input {i}: {error}");
         }
 
+        return Result(transaction, spent, change);
+    }
+
+    private static P2mrSpendResult Result(Transaction transaction, TxOut[] spent, long change)
+    {
         var fee = spent.Sum(o => o.Value.Satoshi) - transaction.Outputs.Sum(o => o.Value.Satoshi);
         return new P2mrSpendResult(transaction.ToBytes(), transaction.GetHash().ToString(),
                                    transaction.GetVirtualSize(), fee, change,

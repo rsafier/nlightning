@@ -1,30 +1,40 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 
 namespace NLightning.Infrastructure.Bitcoin.Crypto.Shrincs;
 
+using Domain.Crypto.Constants;
 using Domain.Crypto.Interfaces;
 using Domain.Crypto.Models;
 using Domain.Exceptions;
 
 /// <summary>
-/// <see cref="IShrincsService"/> over the module <see cref="Shrincs"/>. A stateful signature claims its counter
-/// from the <see cref="IShrincsCounterStore"/> first, which commits it before returning; this service then refuses
-/// a counter that is out of range or not above every counter it has already signed with for that key in this
-/// process (a second line of defence against a faulty store). Thread-safe.
+/// <see cref="IShrincsService"/> over the module <see cref="Shrincs"/>, with <b>one</b> counter store bound at
+/// construction: a caller cannot choose where a counter comes from. A stateful signature validates its arguments,
+/// then claims its counter in the store (committed, with the digest of the message, before the store returns),
+/// then signs. Thread-safe.
 /// </summary>
+/// <remarks>
+/// The store is the only guard against reusing a one-time key. The service also remembers, per key, which message
+/// each counter signed in this process and refuses another message at a remembered counter, but that is a check on
+/// a faulty store, not a second source of truth: it is lost at every restart.
+/// </remarks>
 internal sealed class ShrincsService : IShrincsService
 {
-    private readonly ConcurrentDictionary<string, ulong> _highestSigned = new();
+    private readonly Dictionary<string, Dictionary<ulong, string>> _signed = new(StringComparer.Ordinal);
+    private readonly Lock _signedLock = new();
+    private readonly IShrincsCounterStore _counterStore;
     private readonly ulong _maxLeaves;
 
-    public ShrincsService() : this(Domain.Crypto.Constants.ShrincsConstants.DefaultMaxLeaves)
+    public ShrincsService(IShrincsCounterStore counterStore) : this(counterStore, ShrincsConstants.DefaultMaxLeaves)
     {
     }
 
+    /// <param name="counterStore">The durable one-time state of every key this service signs with.</param>
     /// <param name="maxLeaves">The largest stateful tree this instance generates and signs with.</param>
-    public ShrincsService(ulong maxLeaves)
+    public ShrincsService(IShrincsCounterStore counterStore, ulong maxLeaves)
     {
+        ArgumentNullException.ThrowIfNull(counterStore);
+        _counterStore = counterStore;
         _maxLeaves = maxLeaves;
     }
 
@@ -39,32 +49,47 @@ internal sealed class ShrincsService : IShrincsService
     public ShrincsStructure GetStructure(ReadOnlySpan<byte> secretKey) => Shrincs.ParseStructure(secretKey);
 
     /// <inheritdoc/>
+    public Task RegisterKeyAsync(ReadOnlyMemory<byte> secretKey, CancellationToken cancellationToken = default) =>
+        GuardedAsync(() => _counterStore.RegisterKeyAsync(Shrincs.PublicKeyFromSecretKey(secretKey.Span),
+                                                          cancellationToken));
+
+    /// <inheritdoc/>
+    public async Task<ulong> PeekNextCounterAsync(ReadOnlyMemory<byte> secretKey,
+                                                  CancellationToken cancellationToken = default)
+    {
+        var publicKey = Shrincs.PublicKeyFromSecretKey(secretKey.Span);
+        ulong next = 0;
+        await GuardedAsync(async () => next = await _counterStore.PeekNextAsync(publicKey, cancellationToken)
+                                                                 .ConfigureAwait(false)).ConfigureAwait(false);
+        return next;
+    }
+
+    /// <inheritdoc/>
     public async Task<ShrincsSignature> SignStatefulAsync(ReadOnlyMemory<byte> secretKey,
                                                           ReadOnlyMemory<byte> message,
                                                           ReadOnlyMemory<byte> context,
-                                                          IShrincsCounterStore counterStore,
                                                           ShrincsExhaustionPolicy exhaustionPolicy =
                                                               ShrincsExhaustionPolicy.Fail,
                                                           CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(counterStore);
+        // Everything that can refuse is checked before the claim: a refused call must not spend a one-time key.
+        if (context.Length > ShrincsConstants.MaxContextLen)
+            throw new ArgumentException("A SHRINCS context is at most 255 bytes", nameof(context));
+
         var structure = Shrincs.ParseStructure(secretKey.Span);
         var publicKey = Shrincs.PublicKeyFromSecretKey(secretKey.Span);
         var capacity = structure.Capacity ?? ulong.MaxValue;
+        if (capacity > 0)
+            Shrincs.CheckStructure(structure, _maxLeaves);
 
+        var digest = MessageDigest(context.Span, message.Span);
         ulong? counter = null;
         if (capacity > 0)
         {
-            try
-            {
-                // The store commits the claim before it returns: from here on the counter is spent, signed or not.
-                counter = await counterStore.ClaimNextAsync(publicKey, capacity, cancellationToken)
-                                            .ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is not OperationCanceledException and not ShrincsStateException)
-            {
-                throw new ShrincsStateException("The SHRINCS counter store failed to commit a claim", e);
-            }
+            // The store commits the claim before it returns: from here on the counter belongs to this message.
+            await GuardedAsync(async () => counter = await _counterStore
+                                                          .ClaimAsync(publicKey, capacity, digest, cancellationToken)
+                                                          .ConfigureAwait(false)).ConfigureAwait(false);
         }
 
         if (counter is null)
@@ -79,22 +104,19 @@ internal sealed class ShrincsService : IShrincsService
         if (claimed >= capacity || structure.LeafPosition(claimed) is null)
             throw new ShrincsStateException($"The SHRINCS counter store returned counter {claimed}, out of range");
 
-        var keyId = Convert.ToHexString(publicKey);
-        var accepted = false;
-        _highestSigned.AddOrUpdate(keyId,
-                                   _ =>
-                                   {
-                                       accepted = true;
-                                       return claimed;
-                                   },
-                                   (_, highest) =>
-                                   {
-                                       accepted = claimed > highest;
-                                       return accepted ? claimed : highest;
-                                   });
-        if (!accepted)
-            throw new ShrincsStateException(
-                $"The SHRINCS counter store returned counter {claimed} again: refusing to reuse a one-time key");
+        var digestHex = Convert.ToHexString(digest);
+        lock (_signedLock)
+        {
+            var keyId = Convert.ToHexString(publicKey);
+            if (!_signed.TryGetValue(keyId, out var byCounter))
+                _signed[keyId] = byCounter = [];
+            if (byCounter.TryGetValue(claimed, out var earlier) && earlier != digestHex)
+                throw new ShrincsStateException(
+                    $"The SHRINCS counter store returned counter {claimed} again for another message: refusing to "
+                  + "reuse a one-time key");
+
+            byCounter[claimed] = digestHex;
+        }
 
         return new ShrincsSignature(
             Shrincs.Sign(message.Span, context.Span, secretKey.Span, claimed, default, _maxLeaves), claimed);
@@ -102,14 +124,46 @@ internal sealed class ShrincsService : IShrincsService
 
     /// <inheritdoc/>
     public byte[] SignStateless(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> context,
-                                byte[]? optRand = null) =>
-        Shrincs.Sign(message, context, secretKey, null, optRand, _maxLeaves);
+                                byte[]? optRand = null)
+    {
+        if (optRand is not null)
+            return Shrincs.Sign(message, context, secretKey, null, optRand, _maxLeaves);
+
+        Span<byte> fresh = stackalloc byte[ShrincsConstants.OptRandLen];
+        RandomNumberGenerator.Fill(fresh);
+        return Shrincs.Sign(message, context, secretKey, null, fresh, _maxLeaves);
+    }
+
+    /// <inheritdoc/>
+    public byte[] SignStatelessDeterministic(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> message,
+                                             ReadOnlySpan<byte> context) =>
+        Shrincs.Sign(message, context, secretKey, null, default, _maxLeaves);
 
     /// <inheritdoc/>
     public bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context,
                        ReadOnlySpan<byte> publicKey) =>
         Shrincs.Verify(message, signature, context, publicKey);
 
-    /// <summary>48 bytes from the system's secure random source, for <see cref="GenerateKey"/>.</summary>
-    public static byte[] NewSeed() => RandomNumberGenerator.GetBytes(Domain.Crypto.Constants.ShrincsConstants.SeedLen);
+    /// <summary>What a claim is recorded under: <c>SHA256(len(context) || context || message)</c>.</summary>
+    internal static byte[] MessageDigest(ReadOnlySpan<byte> context, ReadOnlySpan<byte> message)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData([(byte)context.Length]);
+        hash.AppendData(context);
+        hash.AppendData(message);
+        return hash.GetHashAndReset();
+    }
+
+    /// <summary>Any failure of the store is a refusal to sign.</summary>
+    private static async Task GuardedAsync(Func<Task> call)
+    {
+        try
+        {
+            await call().ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException and not ShrincsStateException)
+        {
+            throw new ShrincsStateException("The SHRINCS counter store failed", e);
+        }
+    }
 }

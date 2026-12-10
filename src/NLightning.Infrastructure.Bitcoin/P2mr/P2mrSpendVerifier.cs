@@ -15,7 +15,9 @@ using Domain.Onchain.P2mr;
 /// small numbers, <c>OP_DROP</c>, <c>OP_DUP</c>, <c>OP_VERIFY</c>, <c>OP_EQUAL(VERIFY)</c>, <c>OP_NOT</c>,
 /// <c>OP_NUMEQUAL</c>, <c>OP_SIZE</c>, <c>OP_SHA256</c>, <c>OP_CHECKLOCKTIMEVERIFY</c>,
 /// <c>OP_CHECKSEQUENCEVERIFY</c> and the signature opcodes), not all of tapscript: any other opcode is
-/// <see cref="P2mrSpendError.UnsupportedOpcode"/>, never a pass. It is not a consensus implementation.
+/// <see cref="P2mrSpendError.UnsupportedOpcode"/>, never a pass. It is not a consensus implementation. The relay
+/// policy mode also applies MINIMALDATA (pushes and numbers); <c>OP_IF</c> and <c>OP_NOTIF</c> are not implemented,
+/// so there is nothing for MINIMALIF to check.
 /// </remarks>
 internal sealed class P2mrSpendVerifier
 {
@@ -135,10 +137,7 @@ internal sealed class P2mrSpendVerifier
         _ => [0xfe, (byte)value, (byte)(value >> 8), (byte)(value >> 16), (byte)(value >> 24)]
     };
 
-    /// <summary>The <c>OP_SUCCESSx</c> opcodes of BIP 342.</summary>
-    private static bool IsOpSuccess(byte opcode) =>
-        opcode is 80 or 98 or (>= 126 and <= 129) or (>= 131 and <= 134) or (>= 137 and <= 138)
-            or (>= 141 and <= 142) or (>= 149 and <= 153) or (>= 187 and <= 254);
+    private static bool IsOpSuccess(byte opcode) => P2mrLeafPolicy.IsOpSuccess(opcode);
 
     /// <summary>Reads one opcode and its push data; false when the script ends inside a push.</summary>
     private static bool TryReadOp(ReadOnlySpan<byte> script, ref int position, out byte opcode, out byte[]? push)
@@ -284,6 +283,9 @@ internal sealed class P2mrSpendVerifier
                 if (!TryReadOp(script, ref position, out var opcode, out var push))
                     return P2mrSpendError.BadOpcode;
 
+                if (_standard && push is not null && !IsMinimalPush(opcode, push))
+                    return P2mrSpendError.MinimalData;
+
                 var error = push is not null ? Push(stack, push) : Execute(opcode, stack);
                 if (error != P2mrSpendError.None)
                     return error;
@@ -364,13 +366,36 @@ internal sealed class P2mrSpendVerifier
             }
         }
 
+        /// <summary>A script number; under the relay policy it must be minimally encoded.</summary>
+        private P2mrSpendError ReadNumber(byte[] value, out long number, int maxLength = MaxScriptNumLen)
+        {
+            if (!TryReadNumber(value, out number, maxLength))
+                return P2mrSpendError.ScriptNumber;
+
+            // Minimal: no trailing zero byte unless it carries the sign of a value whose top bit is set.
+            var minimal = value.Length == 0 || (value[^1] & 0x7f) != 0 || (value.Length > 1 && (value[^2] & 0x80) != 0);
+            return _standard && !minimal ? P2mrSpendError.MinimalData : P2mrSpendError.None;
+        }
+
+        /// <summary>MINIMALDATA for a push: the shortest opcode that can push those bytes.</summary>
+        private static bool IsMinimalPush(byte opcode, byte[] push) => push.Length switch
+        {
+            0 => opcode == 0,
+            1 when push[0] is >= 1 and <= 16 => false,
+            1 when push[0] == 0x81 => false,
+            <= 75 => opcode == push.Length,
+            <= 255 => opcode == OpPushData1,
+            <= 65535 => opcode == OpPushData2,
+            _ => true
+        };
+
         /// <summary>BIP 65: the operand stays on the stack.</summary>
         private P2mrSpendError CheckLockTime(List<byte[]> stack)
         {
             if (stack.Count < 1)
                 return P2mrSpendError.InvalidStackOperation;
-            if (!TryReadNumber(stack[^1], out var lockTime, MaxLockTimeNumLen))
-                return P2mrSpendError.ScriptNumber;
+            if (ReadNumber(stack[^1], out var lockTime, MaxLockTimeNumLen) is not P2mrSpendError.None and var lockTimeError)
+                return lockTimeError;
             if (lockTime < 0)
                 return P2mrSpendError.NegativeLockTime;
 
@@ -385,8 +410,8 @@ internal sealed class P2mrSpendVerifier
         {
             if (stack.Count < 1)
                 return P2mrSpendError.InvalidStackOperation;
-            if (!TryReadNumber(stack[^1], out var sequence, MaxLockTimeNumLen))
-                return P2mrSpendError.ScriptNumber;
+            if (ReadNumber(stack[^1], out var sequence, MaxLockTimeNumLen) is not P2mrSpendError.None and var sequenceError)
+                return sequenceError;
             if (sequence < 0)
                 return P2mrSpendError.NegativeLockTime;
             if ((sequence & SequenceDisableFlag) != 0)
@@ -416,23 +441,25 @@ internal sealed class P2mrSpendVerifier
             return P2mrSpendError.None;
         }
 
-        private static P2mrSpendError Not(List<byte[]> stack)
+        private P2mrSpendError Not(List<byte[]> stack)
         {
             if (stack.Count < 1)
                 return P2mrSpendError.InvalidStackOperation;
-            if (!TryReadNumber(stack[^1], out var number))
-                return P2mrSpendError.ScriptNumber;
+            if (ReadNumber(stack[^1], out var number) is not P2mrSpendError.None and var numberError)
+                return numberError;
 
             stack[^1] = number == 0 ? [1] : [];
             return P2mrSpendError.None;
         }
 
-        private static P2mrSpendError NumEqual(List<byte[]> stack)
+        private P2mrSpendError NumEqual(List<byte[]> stack)
         {
             if (stack.Count < 2)
                 return P2mrSpendError.InvalidStackOperation;
-            if (!TryReadNumber(stack[^1], out var b) || !TryReadNumber(stack[^2], out var a))
-                return P2mrSpendError.ScriptNumber;
+            if (ReadNumber(stack[^1], out var b) is not P2mrSpendError.None and var rightError)
+                return rightError;
+            if (ReadNumber(stack[^2], out var a) is not P2mrSpendError.None and var leftError)
+                return leftError;
 
             stack.RemoveRange(stack.Count - 2, 2);
             stack.Add(a == b ? [1] : []);
@@ -462,8 +489,8 @@ internal sealed class P2mrSpendVerifier
         {
             if (stack.Count < 3)
                 return P2mrSpendError.InvalidStackOperation;
-            if (!TryReadNumber(stack[^2], out var number))
-                return P2mrSpendError.ScriptNumber;
+            if (ReadNumber(stack[^2], out var number) is not P2mrSpendError.None and var numberError)
+                return numberError;
 
             var error = CheckSig(stack[^3], stack[^1], out var success);
             if (error != P2mrSpendError.None)

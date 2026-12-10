@@ -33,15 +33,50 @@ public sealed class P2mrTreeNode
 
     public bool IsLeaf => Script is not null;
 
-    /// <summary>A leaf.</summary>
-    /// <exception cref="ArgumentException">The leaf version has its lowest bit set.</exception>
+    /// <summary>A PQC leaf <c>&lt;key&gt; OP_CHECKSIG</c> for a typed key (0x01, 0x03 or 0x07 with its exact size).</summary>
+    /// <exception cref="ArgumentException">Not a key the PQC leaf version checks signatures for.</exception>
+    public static P2mrTreeNode PqcLeaf(byte[] publicKey) => SingleKeyLeaf(P2mrConstants.LeafVersionPqc, publicKey);
+
+    /// <summary>An ECC leaf <c>&lt;key&gt; OP_CHECKSIG</c> for a 66-byte or 98-byte key.</summary>
+    /// <exception cref="ArgumentException">Not a key the ECC leaf version checks signatures for.</exception>
+    public static P2mrTreeNode EccLeaf(byte[] publicKey) => SingleKeyLeaf(P2mrConstants.LeafVersionEcc, publicKey);
+
+    /// <summary>
+    /// A leaf of the PQC (0xc2) or ECC (0xc4) leaf version whose script passes <see cref="P2mrLeafPolicy"/>: no
+    /// <c>OP_SUCCESSx</c>, and every key handed to a signature opcode of a known type and size.
+    /// </summary>
+    /// <exception cref="ArgumentException">The leaf would be anyone-can-spend or unspendable.</exception>
     public static P2mrTreeNode Leaf(byte leafVersion, byte[] script)
+    {
+        ArgumentNullException.ThrowIfNull(script);
+        if (P2mrLeafPolicy.Check(leafVersion, script) is { } error)
+            throw new ArgumentException($"Unsafe P2MR leaf: {error}", nameof(script));
+
+        return new P2mrTreeNode(leafVersion, script.ToArray());
+    }
+
+    /// <summary>
+    /// A leaf of <b>any</b> version and script, unchecked. Consensus accepts every spend of an undefined leaf
+    /// version, of a script with <c>OP_SUCCESSx</c> and of an unknown key type without checking a signature, so
+    /// an output built with such a leaf can be taken by anyone. Only for tests and for rebuilding a tree that
+    /// already exists on chain; <see cref="P2mrScriptTree"/> still refuses it unless told to skip its check.
+    /// </summary>
+    public static P2mrTreeNode UnsafeLeafOfAnyVersion(byte leafVersion, byte[] script)
     {
         ArgumentNullException.ThrowIfNull(script);
         if ((leafVersion & 1) != 0)
             throw new ArgumentException("The lowest bit of a leaf version is not set", nameof(leafVersion));
 
         return new P2mrTreeNode(leafVersion, script.ToArray());
+    }
+
+    private static P2mrTreeNode SingleKeyLeaf(byte leafVersion, byte[] publicKey)
+    {
+        ArgumentNullException.ThrowIfNull(publicKey);
+        if (P2mrLeafPolicy.CheckKey(leafVersion, publicKey) is { } error)
+            throw new ArgumentException($"Unsafe P2MR leaf: {error}", nameof(publicKey));
+
+        return new P2mrTreeNode(leafVersion, P2mrScripts.SingleKeyScript(publicKey));
     }
 
     /// <summary>A branch over two nodes.</summary>

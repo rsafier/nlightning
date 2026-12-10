@@ -136,13 +136,18 @@ nothing resolves them in the node.
 ### Limits of the spike
 
 - Side channels: multiplications by a secret P-521 scalar run a fixed 522-step Montgomery ladder, but `BigInteger`
-  is not constant-time and cannot be wiped. SHRINCS wipes buffers on a best-effort basis.
+  is not constant-time and cannot be wiped: **a hard blocker for any signing on a peer's schedule** (§7, NL-1436).
+  SHRINCS wipes buffers on a best-effort basis.
 - Speed (Apple silicon, `p2mr-probe bench`): P-521 verify 40 ms and sign 140 ms (the node: 0.9 ms); SHRINCS
   stateless sign 1.0 s; stateful sign 28 ms (unbalanced 32), 80 ms (balanced 8), 1.1 s (balanced 12), 20 s
   (balanced 16), because the authentication path is recomputed from the seed for every signature and nothing is
   cached; key generation 0.25 s to 22 s the same way; SHRINCS verify 0.3 ms.
 - `P2mrSpendVerifier` implements the opcodes of the wallet's templates, of the vectors and of the channel scripts
-  of §9 (`OP_SIZE`, `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`). Any other opcode is
+  of §9 (`OP_SIZE`, `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY`). Its relay-policy mode applies MINIMALDATA; `OP_IF` is
+  not implemented, so MINIMALIF has nothing to check.
+- A tree is checked when it is built (`P2mrLeafPolicy`): a single leaf, a leaf version other than 0xc2/0xc4, an
+  `OP_SUCCESSx` or an unknown key type is refused, because consensus would let anyone spend it. The unchecked
+  factories are named `Unsafe...`. Any other opcode is
   `UnsupportedOpcode`, never a pass. It is a self-check, not a consensus implementation.
 - The stateful tree is capped at 2^16 one-time keys (`ShrincsConstants.DefaultMaxLeaves`).
 
@@ -172,6 +177,8 @@ leaves: SHRINCS 0x01, hybrid 0x07, ECC 98-byte key). No local bitcoind: faucet a
 | Send through the hybrid 0x07 leaf (745-byte signature, 379 vB) | `747a1b574ace07a8947c73b0718aa0db8309df9e1998661cc5db7c50261a49d4` | 664 |
 | Send through the ECC leaf (197-byte signature, 222 vB) | `0e9f3f5cc609ab6647858b68276292ff57562fe299f88ec1ea7a8b320981caea` | 665 |
 | Three-input send through the SHRINCS leaf (counters 1, 2, 3: 565, 581, 597 bytes; 747 vB) | `dc5a986c005f9a8783b39af689f225573c2683a321a910bbf7a63ed44b2593a9` | 667 |
+| After the review fixes (journal store, derived aux): hybrid leaf at counter 2 (777 bytes) | `2b83a1979b4be2e3b7fe6283222f64f5c4cbcbe462a64c2abc27aebc2a8f3291` | accepted by the mempool when recorded |
+| Explicit **stateless** send through the SHRINCS leaf: two 5,778-byte signatures, 3,129 vB, no counter touched | `024c5209379c1b58879ad4d982a2d43010cf2a7849e84976b2b55ea3c59b12b3` | accepted by the mempool when recorded |
 | After the last code change: ECC leaf again, and the hybrid leaf at counter 1 (761-byte signature) | `0d30bd4c323950cf69aa3adca9d2e88c94dd1e87488842b127253844f9947654`, `29d3e4e4493892569d7a9afea6a3980649bbe69e1ad6f2c3483bd695315bb9f4` | accepted by the mempool when recorded |
 
 Finding: the explorer's address endpoints (`/address/<addr>`, `/utxo`, `/txs`, `/scripthash/...`) timed out on
@@ -181,28 +188,66 @@ output is used only when the raw transaction served under its id hashes to that 
 
 ## 7. The never-reuse counter
 
-`IShrincsCounterStore.ClaimNextAsync(publicKey, capacity)` returns a counter only after the claim is committed. The
-port `IShrincsService` has no method that takes a counter, so a stateful signature cannot be made without a claim;
-`ShrincsService` also refuses a counter that is out of range or not above every counter it already signed with for
-that key in the process. A claimed counter that is never used is lost on purpose.
+Signing two different messages with one SHRINCS key and one counter lets anyone who sees both signatures forge.
+The rules, as built after the adversarial review of 2026-12-09 (NL-1445):
+
+- **One store, bound at construction.** `IShrincsService` and `IP2mrSigner` take no counter and no store: the
+  SHRINCS service gets one `IShrincsCounterStore` when it is built (the container's), and a caller cannot pick
+  another. The node's container holds `UnconfiguredShrincsCounterStore`, which refuses everything, until it has a
+  database store (NL-1438). The in-memory store is internal, for tests.
+- **Missing state is a refusal, never a fresh start.** A key has state only after `RegisterKeyAsync`, called once
+  when the key is generated. A claim for an unregistered key, or over a missing, empty, foreign or damaged
+  journal, throws `ShrincsStateException`, whatever the exhaustion policy. Signing statelessly then is a separate,
+  explicit call (`SignPqcStateless`, `BuildPqcStateless`, the probe's `--stateless`).
+- **The claim is committed before the signature exists**, with the digest of the message
+  (`SHA256(len(ctx) ‖ ctx ‖ message)`).
+- **The same message again gets the same counter.** Stateful signing is deterministic, so re-signing a message
+  (a retransmission, a rebroadcast) returns the same signature and spends nothing; another message always gets a
+  new counter. For hybrid keys the elliptic-curve parts take their auxiliary randomness from the key and the
+  message (`HMAC-SHA256(key, "nltg/p2mr/aux" ‖ message)`), so the bytes SHRINCS signs are the same again.
+- **Nothing is claimed before everything else is checked**: context length, tree size, the leaf, the funds, and
+  that the key has a counter for every input (`peek + inputs <= capacity`). An estimate
+  (`P2mrSpendBuilder.EstimatePqcAsync`, the probe's `--dry-run`) claims nothing.
+- **A failed broadcast still burns its counters.** That cannot be avoided: the signature existed. Keep the built
+  transaction and send those bytes again; building again budgets the fee for the next counters, which is another
+  transaction.
+
+`FileShrincsCounterStore` (the tools' store) is an append-only journal: a header, one `key` line per registered
+key, one `claim <key> <counter> <digest>` line per claim, each flushed to disk before the claim returns. Nothing is
+rewritten or renamed, so no older state can reappear after a crash; the next counter is the largest claimed plus
+one (duplicate lines and upper-case keys cannot lower it); a last line without its newline is a claim that never
+returned and is dropped; a damaged line elsewhere refuses. Processes are kept apart by a lock file created
+exclusively, not by share modes or advisory locks; a lock left by a dead process refuses until a human removes it.
 
 ### How it fits the node (P3 work, not built)
 
 It is the pattern of `IChannelSignerGuardStore` (NL-1345) and `IChannelKeyIndexStore` (NL-1388):
 
-- A table `ShrincsKeyCounters` (`PublicKey` primary key, `NextCounter`, `Capacity`, `StatelessOnly`, owner columns),
-  a `ShrincsCounterDbRepository` behind the Domain port, forwarded by every `IUnitOfWork` wrapper (the interface
-  default throws, as for the signer guards, so a signer over a wrapper that forgot it refuses to sign).
-- A claim is one conditional update (`NextCounter = NextCounter + 1 WHERE NextCounter = expected`) in its own
-  transaction, **checked by the node write fence before the commit** (`FencedWrite`, NL-1342) and committed before
-  the signature leaves the signer. A fenced or failed write refuses the signature. The mark never goes down.
+- A table `ShrincsKeyCounters` (`PublicKey` primary key, `NextCounter`, `Capacity`, `StatelessOnly`, owner columns)
+  and `ShrincsCounterClaims` (`PublicKey`, `Counter`, `MessageDigest`), a repository behind the Domain port,
+  forwarded by every `IUnitOfWork` wrapper (the interface default throws, as for the signer guards, so a signer
+  over a wrapper that forgot it refuses to sign).
+- A claim is one conditional update (`NextCounter = NextCounter + 1 WHERE NextCounter = expected`) with its claim
+  row in one transaction, **checked by the node write fence before the commit** (`FencedWrite`, NL-1342) and
+  committed before the signature leaves the signer. A fenced or failed write refuses the signature.
 - A second process over the same database cannot hand out the same counter: the conditional update fails and the
   claim is retried from the new value (as the `LedgerSeq` concurrency token does for the accounting sealer).
 - **Restore is the dangerous case.** Counters must never come back from a backup. `restorechanbackup`, a restored
-  database and a key file moved to another machine must set `StatelessOnly` for every key before the node signs
-  (the spec's rule: without current state, sign statelessly). The start-up check that today raises the channel key
-  index past `channel.backup` (`BackupFileKeyIndexGuard`) is the place for it.
-- For channel keys the stronger form in §8.3 ties the counter to the commitment number and records the digest.
+  database and a key file moved to another machine must set `StatelessOnly` for every key before the node signs.
+  The start-up check that today raises the channel key index past `channel.backup` (`BackupFileKeyIndexGuard`) is
+  the place for it.
+- For channel keys §8.3 ties the counter to the commitment number as well.
+
+### P-521 is not constant-time: a hard blocker (NL-1436)
+
+`P521Schnorr` runs on `BigInteger`. **No node-side code may sign with P-521 at a time or on a message a peer
+chooses until NL-1436 is fixed.** Where P-521 signs today:
+
+- the probe: the `ecc` leaf and the hybrid leaf, when its operator runs `send`;
+- the py-pqln peer: only a cooperative close through the funding output's ECC leaf (`funding_ecc`). A close we
+  start through that leaf is our operator's choice. A close the **peer** starts through it is refused unless the
+  node runs with `--allow-ecc-close` (the interop fixture sets it for the one scenario that needs it). The
+  `payment_ecc` key never signs: we sweep `to_remote` through its SHRINCS leaf.
 
 ## 8. P3: an experimental P2MR channel type (design only)
 
@@ -431,10 +476,11 @@ commitment and once per HTLC transaction it broadcasts; `delayed`, `payment` and
 payment costs each side two `funding` signatures and one `htlc` signature, so **a channel lasts about 125
 payments** before its funding keys are spent.
 
-Our peer keeps the counters of all keys in one file (`FileShrincsCounterStore`: temporary file, flush to disk,
-rename, an exclusive lock file; no directory fsync, which .NET does not offer) behind `IShrincsCounterStore`, so a
-signature cannot be made without a committed claim; it also refuses at 256, and appends the digest of every
-message signed to a log after signing.
+Our peer keeps the counters of all keys of the node in one journal (`FileShrincsCounterStore`, §7), made once
+with the node's seed and bound to its SHRINCS service: a channel key is registered when it is generated, a claim
+is flushed with the digest of its message before the signature exists, the same message again returns the same
+signature, a key refuses at 256, and keys whose journal is gone refuse instead of starting over
+(`PqlnCounterStateTests`, which also runs two processes over one journal).
 
 ### 9.6 Where it differs from the sketch of §8
 

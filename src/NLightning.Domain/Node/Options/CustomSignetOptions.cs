@@ -23,10 +23,19 @@ public class CustomSignetOptions
     /// <summary>
     /// Registers <see cref="Name"/> as a custom signet (idempotent). Does nothing without a name.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The name is reserved for an experimental network (<see cref="Protocol.Constants.ShrincsNetConstants.Name"/>)
+    /// that was not enabled: only <see cref="Protocol.Constants.ShrincsNetConstants.Register"/>, which asks for
+    /// <c>Features:AllowExperimentalFeatures</c>, registers it.
+    /// </exception>
     public void Register()
     {
-        if (!string.IsNullOrWhiteSpace(Name))
-            BitcoinNetwork.RegisterCustomSignet(Name);
+        if (string.IsNullOrWhiteSpace(Name))
+            return;
+        if (IsReservedExperimentalName(Name) && !BitcoinNetwork.IsCustomSignet(Name))
+            throw new InvalidOperationException(ReservedNameError(Name));
+
+        BitcoinNetwork.RegisterCustomSignet(Name);
     }
 
     /// <summary>
@@ -38,6 +47,8 @@ public class CustomSignetOptions
         if (string.IsNullOrWhiteSpace(Name))
             return errors;
 
+        if (IsReservedExperimentalName(Name) && !BitcoinNetwork.IsCustomSignet(Name))
+            errors.Add(ReservedNameError(Name));
         if (BitcoinNetwork.IsBuiltIn(Name))
             errors.Add($"CustomSignet:Name '{Name}' is a built-in network, not a custom signet.");
         if (!network.IsSignet)
@@ -45,4 +56,11 @@ public class CustomSignetOptions
 
         return errors;
     }
+
+    private static bool IsReservedExperimentalName(string name) =>
+        string.Equals(name.Trim(), Protocol.Constants.ShrincsNetConstants.Name, StringComparison.OrdinalIgnoreCase);
+
+    private static string ReservedNameError(string name) =>
+        $"CustomSignet:Name '{name}' is an experimental prototype network: it needs Features:AllowExperimentalFeatures "
+      + "and is not available as a plain custom signet.";
 }

@@ -35,6 +35,13 @@ internal sealed class PqlnNodeOptions
 
     public int MinDepth { get; set; } = 1;
     public TimeSpan Poll { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Accept a cooperative close the peer starts through the funding output's P-521 leaf. Off by default: that is
+    /// the one place a peer can make this node sign with P-521 when it chooses, and the P-521 code is not
+    /// constant-time (NL-1436). A close we start ourselves may always use the leaf.
+    /// </summary>
+    public bool AllowEccClose { get; set; }
 }
 
 /// <summary>
@@ -71,19 +78,28 @@ internal sealed class PqlnNode : IAsyncDisposable
         Directory.CreateDirectory(Path.Combine(DataDirectory, "channels"));
         Directory.CreateDirectory(Path.Combine(DataDirectory, "keys"));
         var seedPath = Path.Combine(DataDirectory, "seed");
+        var counterPath = Path.Combine(DataDirectory, "keys", "shrincs-counters.state");
         if (!File.Exists(seedPath))
+        {
+            // A new node: the counter journal is made once, with the seed. An existing seed without its journal is
+            // never given a new one: every stateful signature then refuses.
+            FileShrincsCounterStore.Create(counterPath);
             PqlnFiles.WriteSecret(seedPath, Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)));
+        }
 
         Seed = Convert.FromHexString(File.ReadAllText(seedPath).Trim());
         NodeId = Convert.ToHexStringLower(SHA256.HashData([.. Seed, .. "pqln/node_id"u8]));
         Rpc = new BitcoinRpc(options.BitcoinDataDirectory, options.Network, options.RpcPort, options.Wallet);
-        _services = new ServiceCollection().AddP2mrServices().BuildServiceProvider();
+
+        // One durable journal for every one-time counter of this node, bound to the SHRINCS service when it is built:
+        // a claim is on disk, with the digest of its message, before its signature exists.
+        _services = new ServiceCollection()
+                   .AddSingleton<IShrincsCounterStore>(new FileShrincsCounterStore(counterPath))
+                   .AddP2mrServices().BuildServiceProvider();
         Shrincs = _services.GetRequiredService<IShrincsService>();
         P521 = _services.GetRequiredService<IP521SchnorrService>();
         Verifier = new P2mrSpendVerifier(_services.GetRequiredService<IP2mrSigner>());
 
-        // One durable file for every one-time counter of this node: a claim is on disk before its signature exists.
-        Counters = new FileShrincsCounterStore(Path.Combine(DataDirectory, "keys", "shrincs-counters.state"));
         _invoicesPath = Path.Combine(DataDirectory, "invoices.json");
         _invoices = File.Exists(_invoicesPath)
                         ? JsonSerializer.Deserialize<Dictionary<string, PqlnInvoice>>(File.ReadAllText(_invoicesPath)) ?? []
@@ -102,7 +118,6 @@ internal sealed class PqlnNode : IAsyncDisposable
     public BitcoinRpc Rpc { get; }
     public IShrincsService Shrincs { get; }
     public IP521SchnorrService P521 { get; }
-    public IShrincsCounterStore Counters { get; }
     public P2mrSpendVerifier Verifier { get; }
     public CancellationToken Stopping => _stop.Token;
     public string AddressHrp => Options.Network == "regtest" ? "bcrt" : "tb";

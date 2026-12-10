@@ -23,6 +23,30 @@ public class P2mrHybridVectorTests
 
     public static TheoryData<int> Cases => P2mrVectorKit.Indexes(VectorCount);
 
+    /// <summary>The vectors whose spend is valid: the combiner can only reproduce those.</summary>
+    public static TheoryData<int> ValidCases => Filtered(v => v.GetProperty("error").ValueKind == JsonValueKind.Null);
+
+    /// <summary>
+    /// Every vector but the one whose parts sign another key_version's message on purpose (its "sighash" field is
+    /// the right one, which its signatures do not sign).
+    /// </summary>
+    public static TheoryData<int> SighashCases =>
+        Filtered(v => !v.GetProperty("comment").GetString()!.Contains("signed with key_version 0"));
+
+    /// <summary>The vectors of the PQC leaf: the ones with a SHRINCS part.</summary>
+    public static TheoryData<int> PqcCases => Filtered(v => v.TryGetProperty("shrincs_sig", out _));
+
+    private static TheoryData<int> Filtered(Func<JsonElement, bool> keep)
+    {
+        var data = new TheoryData<int>();
+        var vectors = P2mrVectorKit.Load(File).GetProperty("vectors");
+        for (var i = 0; i < vectors.GetArrayLength(); i++)
+            if (keep(vectors[i]))
+                data.Add(i);
+
+        return data;
+    }
+
     private static JsonElement Keys => P2mrVectorKit.Load(File).GetProperty("keys");
 
     [Fact]
@@ -82,14 +106,11 @@ public class P2mrHybridVectorTests
     }
 
     [Theory]
-    [MemberData(nameof(Cases))]
+    [MemberData(nameof(SighashCases))]
     public void Given_AVector_When_TheSignatureMessageIsComputed_Then_ItMatches(int index)
     {
         // Arrange
         var vector = P2mrVectorKit.Load(File).GetProperty("vectors")[index];
-        if (vector.GetProperty("comment").GetString()!.Contains("signed with key_version 0"))
-            return; // That vector's parts sign another key_version's message on purpose; its "sighash" is the right one.
-
         var transaction = P2mrVectorKit.ParseTransaction(P2mrVectorKit.Hex(vector, "unsigned_tx"));
         var spent = vector.GetProperty("prevouts").EnumerateArray()
                           .Select(p => P2mrVectorKit.ParseTxOut(P2mrVectorKit.Hex(p))).ToArray();
@@ -120,26 +141,33 @@ public class P2mrHybridVectorTests
         Assert.Equal(P2mrVectorKit.Hex(vector, "p521_sig"), p521);
         Assert.True(P521Schnorr.Verify(P2mrVectorKit.Hex(keys, "p521_pubkey"), P2mrVectorKit.Hex(vector, "p521_msg"),
                                        p521));
-        if (!vector.TryGetProperty("shrincs_sig", out var shrincsSig))
-            return;
+    }
 
+    [Theory]
+    [MemberData(nameof(PqcCases))]
+    public void Given_APqcVector_When_TheShrincsPartIsSigned_Then_TheSignatureIsByteExact(int index)
+    {
+        // Arrange
+        var vector = P2mrVectorKit.Load(File).GetProperty("vectors")[index];
+        var keys = Keys;
+
+        // Act
         var shrincs = Shrincs.Sign(P2mrVectorKit.Hex(vector, "shrincs_msg"), default,
                                    P2mrVectorKit.Hex(keys, "shrincs_seckey"),
                                    vector.GetProperty("shrincs_state_ctr").GetUInt64());
-        Assert.Equal(P2mrVectorKit.Hex(shrincsSig), shrincs);
+
+        // Assert
+        Assert.Equal(P2mrVectorKit.Hex(vector, "shrincs_sig"), shrincs);
         Assert.True(Shrincs.Verify(P2mrVectorKit.Hex(vector, "shrincs_msg"), shrincs, default,
                                    P2mrVectorKit.Hex(keys, "shrincs_pubkey")));
     }
 
     [Theory]
-    [MemberData(nameof(Cases))]
+    [MemberData(nameof(ValidCases))]
     public void Given_AValidVector_When_TheCombinerSigns_Then_TheWholeSignatureIsByteExact(int index)
     {
         // Arrange
         var vector = P2mrVectorKit.Load(File).GetProperty("vectors")[index];
-        if (vector.GetProperty("error").ValueKind != JsonValueKind.Null)
-            return;
-
         var signer = P2mrVectorKit.NewSigner();
         var sighash = P2mrVectorKit.Hex(vector, "sighash");
         var hashType = vector.GetProperty("hash_type").GetByte();
@@ -153,7 +181,7 @@ public class P2mrHybridVectorTests
         else
         {
             var (ecc, shrincsMessage) = signer.SignPqcEccParts(PqcKey(), sighash, s_zeroAux);
-            var shrincs = Shrincs.Sign(shrincsMessage, default, PqcKey().ShrincsSecretKey,
+            var shrincs = Shrincs.Sign(shrincsMessage, default, PqcKey().GetShrincsSecretKey(),
                                        vector.GetProperty("shrincs_state_ctr").GetUInt64());
             signature = [.. ecc, .. shrincs, hashType];
         }

@@ -71,6 +71,22 @@ public static class ShrincsNetConstants
     /// Registers <see cref="Name"/> as a custom signet, so that <see cref="BitcoinNetwork.Resolve"/> maps it to
     /// signet. Refused unless experimental features are allowed (<c>Features:AllowExperimentalFeatures</c>).
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The registry is <b>process-global and permanent</b> (<see cref="BitcoinNetwork"/> keeps custom signets in a
+    /// static table with no removal): after this call every component of the process resolves the name, whatever
+    /// its own configuration says.
+    /// </para>
+    /// <para>
+    /// The name maps to <b>signet's</b> <c>chain_hash</c> and <c>tb</c> prefixes, because every signet shares the
+    /// signet genesis block. A Lightning peer therefore cannot tell SHRINCSNET from another signet by its
+    /// <c>init</c>: nodes of different signets would talk to each other and fail only at the funding transaction.
+    /// </para>
+    /// <para>
+    /// This is the only way the name gets registered: <c>Node:CustomSignet:Name</c> with this name is refused by
+    /// <c>CustomSignetOptions</c> until this method was called.
+    /// </para>
+    /// </remarks>
     /// <exception cref="InvalidOperationException">Experimental features are not allowed.</exception>
     public static void Register(bool allowExperimentalFeatures)
     {

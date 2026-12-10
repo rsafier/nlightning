@@ -51,6 +51,9 @@ public enum P2mrSpendError
     P521Signature,
     ShrincsSignature,
 
+    /// <summary>Standardness only: a push or a number that is not minimally encoded (MINIMALDATA).</summary>
+    MinimalData,
+
     /// <summary>Standardness only: an unknown public key type.</summary>
     DiscourageUpgradablePubKeyType,
 

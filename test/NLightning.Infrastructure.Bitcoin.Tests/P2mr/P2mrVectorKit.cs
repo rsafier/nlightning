@@ -45,7 +45,8 @@ internal static class P2mrVectorKit
 
     public static byte[] Hex(JsonElement parent, string name) => Hex(parent.GetProperty(name));
 
-    public static P2mrSigner NewSigner() => new(new ShrincsService(), new P521SchnorrService());
+    /// <summary>A signer whose SHRINCS service is bound to a throwaway in-memory counter store.</summary>
+    public static P2mrSigner NewSigner() => new(new ShrincsService(new InMemoryShrincsCounterStore()), new P521SchnorrService());
 
     public static P2mrSpendVerifier NewVerifier() => new(NewSigner());
 

@@ -202,14 +202,14 @@ Kinds: `bug`, `gap` (missing feature; `[EPIC]` in the title marks a large one), 
 |---|---|---|---|---|---|
 | open | 0 | 0 | 2 | 123 | 125 |
 | in-progress | 0 | 1 | 9 | 0 | 10 |
-| fixed | 15 | 77 | 287 | 552 | 931 |
+| fixed | 15 | 78 | 287 | 552 | 932 |
 | wontfix | 0 | 0 | 7 | 15 | 22 |
 | duplicate | 0 | 0 | 3 | 8 | 11 |
-| **Total** | **15** | **78** | **308** | **698** | **1099** |
+| **Total** | **15** | **79** | **308** | **698** | **1100** |
 
 ### Epics
 
-- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436..NL-1439; py-pqln interop NL-1440..NL-1442 fixed: an isolated experimental peer `tools/NLightning.Pqln` passes eleven regtest scenarios against the independent SHRINCS channel prototype py-pqln, follow-ups NL-1443, NL-1444)
+- NL-1430: P2MR and post-quantum signatures for SHRINCSNET (in-progress, medium; plan `docs/agents/P2MR_PQC_PLAN.md`, wave `p2mr-spike`: experimental library code and a console wallet, nothing on by default: P0 P-521 Schnorr NL-1431 and SHRINCS NL-1432, P1 scripts, addresses and sighash NL-1433, P2 wallet and live proof NL-1434, all fixed and byte-exact against the SHRINCSNET fork's vectors; P3 channel-type design NL-1435 open, not scheduled; follow-ups NL-1436..NL-1439; py-pqln interop NL-1440..NL-1442 fixed: an isolated experimental peer `tools/NLightning.Pqln` passes eleven regtest scenarios against the independent SHRINCS channel prototype py-pqln, follow-ups NL-1443, NL-1444; review fixes NL-1445: the one-time counter state fails closed)
 
 - NL-1304: Remote signing production readiness (in-progress, medium; native daemon, injected provisioning, durable signer receipts and live LND proof implemented; pinned VLS core spike; application recovery, compaction, VLS adapter and Nitro follow-ups NL-1305..NL-1308)
 
@@ -11547,7 +11547,7 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Severity:** low
 - **Kind:** tech-debt
 - **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/P521/P521Schnorr.cs`
-- **Evidence:** Verification takes about 40 ms and signing about 140 ms (the node: 0.9 ms). Secret multiplications run a fixed-length ladder, but `BigInteger` operations depend on the values and secrets cannot be wiped.
+- **Evidence:** Verification takes about 40 ms and signing about 140 ms (the node: 0.9 ms). Secret multiplications run a fixed-length ladder, but `BigInteger` operations depend on the values and secrets cannot be wiped. **Hard blocker (review, 2026-12-09): no node-side code may sign with P-521 at a time or on a message a peer chooses until this is fixed.** Today P-521 signs only in the probe (operator-run) and in the py-pqln peer's cooperative close through the funding ECC leaf; a peer-initiated close through that leaf is refused unless `--allow-ecc-close` (plan §7).
 - **Fix sketch:** a fixed-limb field implementation (Mersenne prime, 9 x 58-bit limbs) with complete formulas, or BouncyCastle in every build; decide before any use with value (plan open question 9).
 
 ### NL-1437 The SHRINCS signer recomputes its trees for every signature and caps the stateful tree at 2^16
@@ -11613,3 +11613,12 @@ P3 (105b1f7a) migrated the gossip family: channel_announcement/node_announcement
 - **Location:** `docs/agents/P2MR_PQC_PLAN.md` §9.6, §9.7
 - **Evidence:** Measured on the working prototype: a depth-8 funding key ends a channel after about 125 payments; pre-signed HTLC transactions cost one more one-time signature per HTLC per commitment and cap a 65,535-byte `commitment_signed` at about 97 HTLCs; fees fixed at the open need constant-size signatures, which balanced trees give; neither implementation penalizes the outputs of a revoked HTLC transaction; there is no reserve, HTLC limit or recovery after a restart.
 - **Fix sketch:** fold into NL-1435 when it is scheduled: decide the key budget and re-key rule, whether HTLC transactions stay, anchors or zero-fee v3 commitments, and the second-stage penalty.
+
+### NL-1445 Review fixes: SHRINCS one-time counter state failed open, and the tree builder accepted anyone-can-spend leaves
+- **Status:** fixed (this commit)
+- **Severity:** high
+- **Kind:** bug
+- **Location:** `src/NLightning.Infrastructure.Bitcoin/Crypto/Shrincs/{FileShrincsCounterStore,ShrincsService}.cs`, `src/NLightning.Domain/Onchain/P2mr/{P2mrLeafPolicy,P2mrTreeNode,P2mrScriptTree}.cs`, `src/NLightning.Infrastructure.Bitcoin/P2mr/`, `tools/NLightning.P2mrProbe/`, `tools/NLightning.Pqln/`
+- **Evidence:** An adversarial review of `674c14b2` found no forgery or consensus-strictness bug, but (F1, reproduced) `FileShrincsCounterStore` restarted a key at counter 0 when its state file was deleted, truncated or held the key in upper case, and the last duplicate line won; (F2) its rename was not durable; (F3) the caller chose the store per call; (F4) `P2mrTreeNode.Leaf` accepted any leaf version and script; (F5) counters were claimed before validation, per input without a capacity check, and by `--dry-run`. No real key was exposed: only the spike's own tools signed, on test networks. The two-process test written for the fix also found a race in the new lock (a lock released between the failed create and the existence check escaped as an error).
+- **Fix:** Review fixes, one commit. F1/F2/P1: an append-only journal (header, `key` and `claim` lines, each flushed; nothing renamed), created once with the keys, keys registered once; a missing, empty, foreign or damaged journal or an unregistered key is `ShrincsStateException`; maximum over duplicates, case-insensitive keys; an exclusive-create lock file. F3: one store bound to `ShrincsService` at construction, no store parameter on `IShrincsService`/`IP2mrSigner`, `InMemoryShrincsCounterStore` internal, the node's container gets a store that refuses. F5: arguments, funds and `peek + inputs <= capacity` checked before any claim; `EstimatePqcAsync` and `--dry-run` claim nothing; a claim records the message digest and the same message gets the same counter and signature (hybrid keys derive their elliptic-curve aux from key and message); explicit `SignPqcStateless`/`BuildPqcStateless`/`--stateless`. F4: `PqcLeaf`/`EccLeaf`, `Leaf` and every `P2mrScriptTree` check `P2mrLeafPolicy` (leaf version, `OP_SUCCESSx`, key types); unchecked factories are named `Unsafe...`. F6: NL-1436 marked a hard blocker; the py-pqln peer refuses a peer-initiated ECC-leaf close by default. F7: the probe's key file v2 has distinct P-521 and secp256k1 keys per leaf, its mode is checked on load, signing keys are classes with methods. F8: tests for all of it (missing/empty/foreign/damaged journal, two instances, two processes, filtered vector theories, unsafe leaves). F9: the displaced doc comment. P2: MINIMALDATA in the verifier's policy mode. P3: `Node:CustomSignet:Name=shrincsnet` is refused unless the experimental registration ran; the global registry and the shared signet `chain_hash` are documented. P4: stateless signing is randomized by default, the deterministic form is a separate method.
+- **Validation:** 423 P2MR/SHRINCS/P-521 tests and 35 py-pqln tests in the normal run; the eleven py-pqln interop scenarios green on the reworked peer; on SHRINCSNET a hybrid spend (`2b83a197...`) and an explicit stateless spend (`024c5209...`) accepted.

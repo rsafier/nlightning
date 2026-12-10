@@ -43,4 +43,22 @@ public class ShrincsNetConstantsTests
         Assert.Contains("AllowExperimentalFeatures", exception.Message);
         Assert.False(BitcoinNetwork.IsBuiltIn(ShrincsNetConstants.Name));
     }
+
+    [Theory]
+    [InlineData("shrincsnet")]
+    [InlineData("ShrincsNet")]
+    public void Given_TheReservedName_When_UsedAsAPlainCustomSignet_Then_ItIsRefused(string name)
+    {
+        // Arrange: the bypass the review found, Node:CustomSignet:Name with the experimental network's name.
+        var options = new Domain.Node.Options.CustomSignetOptions { Name = name };
+
+        // Act
+        var register = Record.Exception(options.Register);
+        var errors = options.GetValidationErrors(BitcoinNetwork.Signet);
+
+        // Assert
+        Assert.IsType<InvalidOperationException>(register);
+        Assert.Contains(errors, e => e.Contains("AllowExperimentalFeatures"));
+        Assert.False(BitcoinNetwork.IsCustomSignet(name));
+    }
 }

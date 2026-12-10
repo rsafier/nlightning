@@ -15,7 +15,7 @@ public class PqlnVectorTests : IDisposable
 {
     private static readonly JsonElement s_vectors = Load();
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("nltg-pqln-vectors-");
-    private readonly ShrincsService _shrincs = new();
+    private readonly ShrincsService _shrincs = new(new InMemoryShrincsCounterStore());
     private readonly P521SchnorrService _p521 = new();
 
     public static TheoryData<int, bool> CommitmentCases
@@ -57,13 +57,13 @@ public class PqlnVectorTests : IDisposable
     [Theory]
     [InlineData("opener")]
     [InlineData("accepter")]
-    public void Given_ASeed_When_ChannelKeysAreDerived_Then_TheyArePyPqlnsKeysAndNodeId(string party)
+    public async Task Given_ASeed_When_ChannelKeysAreDerived_Then_TheyArePyPqlnsKeysAndNodeId(string party)
     {
         // Arrange
         var seed = Convert.FromHexString(s_vectors.GetProperty("seeds").GetProperty(party).GetString()!);
 
         // Act
-        var keys = Keys(party).Public();
+        var keys = (await KeysAsync(party)).Public();
         var nodeId = Convert.ToHexStringLower(SHA256.HashData([.. seed, .. "pqln/node_id"u8]));
 
         // Assert
@@ -78,7 +78,7 @@ public class PqlnVectorTests : IDisposable
     public async Task Given_TheFirstCounter_When_TheFundingKeysSign_Then_TheSignaturesArePyPqlns(string party)
     {
         // Arrange
-        var keys = Keys(party);
+        var keys = await KeysAsync(party);
         var sighash = Convert.FromHexString(s_vectors.GetProperty("commitments")[0].GetProperty("sighash").GetString()!);
         var theirShrincs = Convert.FromHexString(s_vectors.GetProperty("signatures").GetProperty(party).GetString()!);
         var theirP521 = Convert.FromHexString(s_vectors.GetProperty("p521_signatures").GetProperty(party).GetString()!);
@@ -86,12 +86,15 @@ public class PqlnVectorTests : IDisposable
 
         // Act
         var signature = await keys.SignPqcAsync("funding", sighash, TestContext.Current.CancellationToken);
-        var second = await keys.SignPqcAsync("funding", sighash, TestContext.Current.CancellationToken);
+        var again = await keys.SignPqcAsync("funding", sighash, TestContext.Current.CancellationToken);
+        var other = await keys.SignPqcAsync("funding", new byte[32], TestContext.Current.CancellationToken);
 
-        // Assert: stateful SHRINCS signing is deterministic, and a second signature takes the next one-time key.
+        // Assert: stateful signing is deterministic; the same message again (a retransmission) is the same signature
+        // from the same one-time key, and another message takes the next one.
         Assert.Equal(theirShrincs, signature);
-        Assert.NotEqual(signature, second);
-        Assert.Equal(PqlnChannelKeys.PqcSignatureLen, second.Length);
+        Assert.Equal(signature, again);
+        Assert.NotEqual(signature, other);
+        Assert.Equal(PqlnChannelKeys.PqcSignatureLen, other.Length);
         Assert.True(keys.VerifyPqc(Convert.FromHexString(publicKeys["funding"]), sighash, theirShrincs));
         Assert.True(keys.VerifyEcc(Convert.FromHexString(publicKeys["funding_ecc"]), sighash, theirP521));
         Assert.False(keys.VerifyPqc(Convert.FromHexString(publicKeys["htlc"]), sighash, theirShrincs));
@@ -173,10 +176,10 @@ public class PqlnVectorTests : IDisposable
     [Theory]
     [InlineData("opener")]
     [InlineData("accepter")]
-    public void Given_ACommitmentNumber_When_TheSecretIsDerived_Then_ItAndItsHashArePyPqlns(string party)
+    public async Task Given_ACommitmentNumber_When_TheSecretIsDerived_Then_ItAndItsHashArePyPqlns(string party)
     {
         // Arrange
-        var keys = Keys(party);
+        var keys = await KeysAsync(party);
 
         // Act & Assert
         foreach (var vector in s_vectors.GetProperty("commitments").EnumerateArray()
@@ -222,10 +225,11 @@ public class PqlnVectorTests : IDisposable
         Assert.Throws<PqlnProtocolException>(() => transactions.Commitment(true, 1, snapshot, new byte[32]));
     }
 
-    private PqlnChannelKeys Keys(string party) =>
-        PqlnChannelKeys.Load(Convert.FromHexString(s_vectors.GetProperty("seeds").GetProperty(party).GetString()!),
-                             Path.Combine(_directory.FullName, party), s_vectors.GetProperty("index").GetProperty(party).GetInt32(),
-                             _shrincs, _p521, new InMemoryShrincsCounterStore());
+    private Task<PqlnChannelKeys> KeysAsync(string party) =>
+        PqlnChannelKeys.LoadAsync(Convert.FromHexString(s_vectors.GetProperty("seeds").GetProperty(party).GetString()!),
+                                  Path.Combine(_directory.FullName, party),
+                                  s_vectors.GetProperty("index").GetProperty(party).GetInt32(), _shrincs, _p521,
+                                  TestContext.Current.CancellationToken);
 
     /// <summary>The channel of the vectors as its opener or its accepter sees it.</summary>
     private static PqlnChannelData Data(bool asOpener)

@@ -45,17 +45,19 @@ using Wallet.SilentPayments;
 public static class DependencyInjection
 {
     /// <summary>
-    /// Adds Bitcoin infrastructure services to the specified IServiceCollection.
-    /// </summary>
-    /// <param name="services">The IServiceCollection to add services to.</param>
-    /// <returns>The same service collection so that multiple calls can be chained.</returns>
-    /// <summary>
     /// The experimental P2MR / post-quantum services (NL-1430, <c>docs/agents/P2MR_PQC_PLAN.md</c>): P-521 Schnorr,
     /// SHRINCS, the hybrid combiner and the P2MR spend builder. Pure library code with no dependency on the node;
     /// <see cref="AddBitcoinInfrastructure"/> registers them too.
     /// </summary>
+    /// <remarks>
+    /// The SHRINCS service signs statefully only through the one <see cref="IShrincsCounterStore"/> of the
+    /// container. A host that wants stateful signatures registers its durable store <b>before</b> this call; without
+    /// one, every stateful signature is refused (<see cref="UnconfiguredShrincsCounterStore"/>), which is the node's
+    /// case until it has a database-backed store (NL-1438).
+    /// </remarks>
     public static IServiceCollection AddP2mrServices(this IServiceCollection services)
     {
+        services.TryAddSingleton<IShrincsCounterStore, UnconfiguredShrincsCounterStore>();
         services.TryAddSingleton<IP521SchnorrService, P521SchnorrService>();
         services.TryAddSingleton<IShrincsService, ShrincsService>();
         services.TryAddSingleton<IP2mrSigner, P2mrSigner>();
@@ -63,6 +65,11 @@ public static class DependencyInjection
         return services;
     }
 
+    /// <summary>
+    /// Adds Bitcoin infrastructure services to the specified IServiceCollection.
+    /// </summary>
+    /// <param name="services">The IServiceCollection to add services to.</param>
+    /// <returns>The same service collection so that multiple calls can be chained.</returns>
     public static IServiceCollection AddBitcoinInfrastructure(this IServiceCollection services)
     {
         services.AddSilentPaymentBitcoinServices();

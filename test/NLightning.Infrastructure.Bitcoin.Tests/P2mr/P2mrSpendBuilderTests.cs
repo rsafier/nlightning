@@ -18,7 +18,8 @@ public class P2mrSpendBuilderTests
 {
     private const string FundingTxId = "63e4e7855afc4cffe0ae463e8087fbd6a7f1555dc20658d8384ef27ecd0b2de2";
 
-    private readonly ShrincsService _shrincs = new();
+    private readonly InMemoryShrincsCounterStore _store = new();
+    private readonly ShrincsService _shrincs;
     private readonly P521SchnorrService _p521 = new();
     private readonly P2mrSigner _signer;
     private readonly P2mrSpendBuilder _builder;
@@ -29,20 +30,24 @@ public class P2mrSpendBuilderTests
 
     public P2mrSpendBuilderTests()
     {
+        // One store, bound to the service: the builder and the signer cannot sign with another.
+        _shrincs = new ShrincsService(_store);
         _signer = new P2mrSigner(_shrincs, _p521);
         _builder = new P2mrSpendBuilder(_signer, _shrincs);
-        var p521Secret = P521Schnorr.SecretKeyFromSeed("spend builder p521"u8);
         var secpSecret = Enumerable.Repeat((byte)0x11, 32).ToArray();
         _shrincsKey = new P2mrPqcSigningKey(P2mrConstants.KeyTypeShrincs, NewShrincsKey(1));
-        _hybridKey = new P2mrPqcSigningKey(P2mrConstants.KeyTypeHybridSecp256K1, NewShrincsKey(2), p521Secret,
-                                           secpSecret);
-        _eccKey = new P2mrEccSigningKey(p521Secret, secpSecret);
+        _hybridKey = new P2mrPqcSigningKey(P2mrConstants.KeyTypeHybridSecp256K1, NewShrincsKey(2),
+                                           P521Schnorr.SecretKeyFromSeed("spend builder p521"u8), secpSecret);
+        _eccKey = new P2mrEccSigningKey(P521Schnorr.SecretKeyFromSeed("spend builder ecc p521"u8),
+                                        Enumerable.Repeat((byte)0x22, 32).ToArray());
         _tree = P2mrScriptTree.FromLeaves([
-            P2mrTreeNode.Leaf(P2mrConstants.LeafVersionPqc, P2mrScripts.SingleKeyScript(_signer.GetPublicKey(_shrincsKey))),
-            P2mrTreeNode.Leaf(P2mrConstants.LeafVersionPqc, P2mrScripts.SingleKeyScript(_signer.GetPublicKey(_hybridKey))),
-            P2mrTreeNode.Leaf(P2mrConstants.LeafVersionEcc, P2mrScripts.SingleKeyScript(_signer.GetPublicKey(_eccKey)))
+            P2mrTreeNode.PqcLeaf(_signer.GetPublicKey(_shrincsKey)),
+            P2mrTreeNode.PqcLeaf(_signer.GetPublicKey(_hybridKey)),
+            P2mrTreeNode.EccLeaf(_signer.GetPublicKey(_eccKey))
         ]);
     }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Theory]
     [InlineData(false, 549, 564 + 1)]
@@ -51,20 +56,17 @@ public class P2mrSpendBuilderTests
         bool hybrid, int firstSignature, int secondSignature)
     {
         // Arrange
-        var store = new InMemoryShrincsCounterStore();
         var key = hybrid ? _hybridKey : _shrincsKey;
         P2mrCoin[] coins = [new(FundingTxId, 0, 60_000), new(FundingTxId, 1, 50_000)];
         P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 40_000)];
 
         // Act
-        var spend = await _builder.BuildPqcAsync(_tree, key, coins, payments, 2m, store,
-                                                 cancellationToken: TestContext.Current.CancellationToken);
+        var spend = await _builder.BuildPqcAsync(_tree, key, coins, payments, 2m, cancellationToken: Ct);
 
         // Assert
         var transaction = Transaction.Load(spend.Transaction, Network.RegTest);
         Assert.Equal([firstSignature, secondSignature], spend.SignatureSizes);
-        Assert.Equal(2UL, await store.PeekNextAsync(_shrincs.GetPublicKey(key.ShrincsSecretKey),
-                                                    TestContext.Current.CancellationToken));
+        Assert.Equal(2UL, await _shrincs.PeekNextCounterAsync(key.GetShrincsSecretKey(), Ct));
         Assert.Equal(spend.TxId, transaction.GetHash().ToString());
         Assert.Equal(2, transaction.Outputs.Count);
         Assert.Equal(40_000, transaction.Outputs[0].Value.Satoshi);
@@ -99,17 +101,38 @@ public class P2mrSpendBuilderTests
         Assert.IsType<InvalidOperationException>(tripped);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Given_ASignatureMessageAlreadySigned_When_SignedAgain_Then_TheSameBytesAndNoNewCounter(bool hybrid)
+    {
+        // Arrange: what a rebroadcast or a retransmission needs. The hybrid key's elliptic-curve parts are derived
+        // from the keys and the message, so SHRINCS is asked to sign the same bytes again.
+        var key = hybrid ? _hybridKey : _shrincsKey;
+        var sighash = Enumerable.Repeat((byte)0x42, 32).ToArray();
+
+        // Act
+        var first = await _signer.SignPqcAsync(key, sighash, 0x01, cancellationToken: Ct);
+        var again = await _signer.SignPqcAsync(key, sighash, 0x01, cancellationToken: Ct);
+        var other = await _signer.SignPqcAsync(key, Enumerable.Repeat((byte)0x43, 32).ToArray(), 0x01, cancellationToken: Ct);
+
+        // Assert
+        Assert.Equal(first, again);
+        Assert.NotEqual(first, other);
+        Assert.Equal(2UL, await _shrincs.PeekNextCounterAsync(key.GetShrincsSecretKey(), Ct));
+        Assert.Equal(P2mrSpendError.None,
+                     _signer.VerifySignature(P2mrConstants.LeafVersionPqc, _signer.GetPublicKey(key), again, (_, _) => sighash));
+    }
+
     [Fact]
     public async Task Given_ChangeBelowDust_When_Built_Then_ItGoesToTheFee()
     {
         // Arrange
-        var store = new InMemoryShrincsCounterStore();
         P2mrCoin[] coins = [new(FundingTxId, 0, 11_000)];
         P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 10_000)];
 
         // Act
-        var spend = await _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, store,
-                                                 cancellationToken: TestContext.Current.CancellationToken);
+        var spend = await _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, cancellationToken: Ct);
 
         // Assert
         Assert.Equal(0, spend.ChangeSat);
@@ -121,42 +144,73 @@ public class P2mrSpendBuilderTests
     public async Task Given_TooLittle_When_Built_Then_ItIsRefusedBeforeAnyCounterIsClaimed()
     {
         // Arrange
-        var store = new InMemoryShrincsCounterStore();
         P2mrCoin[] coins = [new(FundingTxId, 0, 10_100)];
         P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 10_000)];
 
         // Act
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, store,
-                                         cancellationToken: TestContext.Current.CancellationToken));
+            () => _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, cancellationToken: Ct));
 
         // Assert
         Assert.Contains("Not enough funds", exception.Message);
-        Assert.Equal(0UL, await store.PeekNextAsync(_shrincs.GetPublicKey(_shrincsKey.ShrincsSecretKey),
-                                                    TestContext.Current.CancellationToken));
+        Assert.Equal(0UL, await _shrincs.PeekNextCounterAsync(_shrincsKey.GetShrincsSecretKey(), Ct));
+    }
+
+    [Fact]
+    public async Task Given_AnEstimate_When_Asked_Then_NothingIsSignedAndNoCounterIsClaimed()
+    {
+        // Arrange
+        P2mrCoin[] coins = [new(FundingTxId, 0, 60_000), new(FundingTxId, 1, 50_000)];
+        P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 40_000)];
+
+        // Act
+        var estimate = await _builder.EstimatePqcAsync(_tree, _shrincsKey, coins, payments, 2m, cancellationToken: Ct);
+        var spend = await _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 2m, cancellationToken: Ct);
+
+        // Assert: the dry run predicts the real spend exactly and costs no one-time key.
+        Assert.Equal(spend.TxId, estimate.TxId);
+        Assert.Equal(spend.VirtualSize, estimate.VirtualSize);
+        Assert.Equal(spend.FeeSat, estimate.FeeSat);
+        Assert.Equal(spend.SignatureSizes, estimate.SignatureSizes);
+        Assert.All(Transaction.Load(estimate.Transaction, Network.RegTest).Inputs,
+                   input => Assert.All(input.WitScript.Pushes.First(), b => Assert.Equal(0, b)));
+        Assert.Equal(2UL, await _shrincs.PeekNextCounterAsync(_shrincsKey.GetShrincsSecretKey(), Ct));
+    }
+
+    [Fact]
+    public async Task Given_MoreInputsThanCountersLeft_When_Built_Then_ItIsRefusedBeforeAnyCounterIsClaimed()
+    {
+        // Arrange: the key (depth 4) has five one-time signatures; three are used.
+        for (var i = 0; i < 3; i++)
+            await _shrincs.SignStatefulAsync(_shrincsKey.GetShrincsSecretKey(), new byte[] { (byte)i }, default,
+                                             cancellationToken: Ct);
+        P2mrCoin[] coins = [new(FundingTxId, 0, 60_000), new(FundingTxId, 1, 50_000), new(FundingTxId, 2, 50_000)];
+        P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 40_000)];
+
+        // Act
+        var refused = await Record.ExceptionAsync(
+            () => _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, cancellationToken: Ct));
+
+        // Assert: before the fix the first two inputs were signed, and their counters burned, before the third failed.
+        Assert.IsType<ShrincsStateException>(refused);
+        Assert.Equal(3UL, await _shrincs.PeekNextCounterAsync(_shrincsKey.GetShrincsSecretKey(), Ct));
     }
 
     [Fact]
     public async Task Given_AnExhaustedKey_When_Built_Then_ThePolicyDecidesAndTheStatelessSpendVerifies()
     {
-        // Arrange: a key of two one-time signatures, both spent.
-        var key = new P2mrPqcSigningKey(P2mrConstants.KeyTypeShrincs, NewShrincsKey(1));
-        var store = new InMemoryShrincsCounterStore();
-        var publicKey = _shrincs.GetPublicKey(key.ShrincsSecretKey);
-        while (await store.ClaimNextAsync(publicKey, 5, TestContext.Current.CancellationToken) is not null)
-        {
-        }
-
+        // Arrange: every one-time signature of the key is spent.
+        for (var i = 0; i < 5; i++)
+            await _shrincs.SignStatefulAsync(_shrincsKey.GetShrincsSecretKey(), new byte[] { (byte)i }, default,
+                                             cancellationToken: Ct);
         P2mrCoin[] coins = [new(FundingTxId, 0, 60_000)];
         P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 40_000)];
 
         // Act
         var refused = await Record.ExceptionAsync(
-            () => _builder.BuildPqcAsync(_tree, key, coins, payments, 1m, store,
-                                         cancellationToken: TestContext.Current.CancellationToken));
-        var spend = await _builder.BuildPqcAsync(_tree, key, coins, payments, 1m, store,
-                                                 ShrincsExhaustionPolicy.Stateless,
-                                                 TestContext.Current.CancellationToken);
+            () => _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, cancellationToken: Ct));
+        var spend = await _builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m,
+                                                 ShrincsExhaustionPolicy.Stateless, Ct);
 
         // Assert
         Assert.IsType<ShrincsStateException>(refused);
@@ -173,11 +227,35 @@ public class P2mrSpendBuilderTests
 
         // Act & Assert
         await Assert.ThrowsAsync<ArgumentException>(
-            () => _builder.BuildPqcAsync(_tree, stranger, coins, [], 1m, new InMemoryShrincsCounterStore(),
-                                         cancellationToken: TestContext.Current.CancellationToken));
+            () => _builder.BuildPqcAsync(_tree, stranger, coins, [], 1m, cancellationToken: Ct));
     }
 
-    private byte[] NewShrincsKey(byte seed) =>
-        _shrincs.GenerateKey(Enumerable.Repeat(seed, ShrincsConstants.SeedLen).ToArray(),
-                             ShrincsStructure.Unbalanced(4)).SecretKey;
+    [Fact]
+    public async Task Given_AKeyWhoseCounterStateIsGone_When_Built_Then_ItIsRefusedWhateverThePolicy()
+    {
+        // Arrange: a leaf of the tree whose SHRINCS key was never recorded in the bound store.
+        var service = new ShrincsService(new InMemoryShrincsCounterStore());
+        var signer = new P2mrSigner(service, _p521);
+        var builder = new P2mrSpendBuilder(signer, service);
+        P2mrCoin[] coins = [new(FundingTxId, 0, 60_000)];
+        P2mrPayment[] payments = [new(P2mrScripts.ScriptPubKey(new byte[32]), 40_000)];
+
+        // Act
+        var refused = await Record.ExceptionAsync(
+            () => builder.BuildPqcAsync(_tree, _shrincsKey, coins, payments, 1m, ShrincsExhaustionPolicy.Stateless, Ct));
+        var stateless = builder.BuildPqcStateless(_tree, _hybridKey, coins, payments, 1m);
+
+        // Assert: missing state never falls back by itself; the explicit stateless spend needs no state at all.
+        Assert.IsType<ShrincsStateException>(refused);
+        Assert.Equal([64 + 132 + ShrincsConstants.StatelessSignatureLen + 1], stateless.SignatureSizes);
+        Assert.Equal(stateless.VirtualSize, stateless.FeeSat);
+    }
+
+    private byte[] NewShrincsKey(byte seed)
+    {
+        var secretKey = _shrincs.GenerateKey(Enumerable.Repeat(seed, ShrincsConstants.SeedLen).ToArray(),
+                                             ShrincsStructure.Unbalanced(4)).SecretKey;
+        _store.Register(_shrincs.GetPublicKey(secretKey));
+        return secretKey;
+    }
 }

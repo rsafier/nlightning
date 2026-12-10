@@ -1,6 +1,5 @@
 namespace NLightning.Domain.Onchain.P2mr;
 
-using Crypto.Interfaces;
 using Crypto.Models;
 
 /// <summary>
@@ -20,13 +19,20 @@ public interface IP2mrSigner
     /// <summary>
     /// A signature for a PQC key over <paramref name="sighash"/> (the P2MR signature message with
     /// <c>key_version</c> = the key type): <c>[BIP340] [P521] SHRINCS hash_type</c>. The SHRINCS part is stateful:
-    /// its counter is claimed from <paramref name="counterStore"/> and committed before anything is signed.
+    /// its counter is claimed in the counter store bound to the SHRINCS service, committed before the SHRINCS
+    /// signature is made. The elliptic-curve parts are derived from the keys and the signature message alone, so
+    /// signing the same message again gives the same signature and takes no new counter.
     /// </summary>
     /// <param name="hashType">Mandatory and not 0x00 in this leaf version (0x01-0x03, 0x81-0x83).</param>
     Task<byte[]> SignPqcAsync(P2mrPqcSigningKey key, ReadOnlyMemory<byte> sighash, byte hashType,
-                              IShrincsCounterStore counterStore,
                               ShrincsExhaustionPolicy exhaustionPolicy = ShrincsExhaustionPolicy.Fail,
                               CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// A signature for a PQC key whose SHRINCS part is <b>stateless</b> (5,777 bytes): it touches no counter and no
+    /// counter store. The explicit choice for a key whose one-time state is used up, lost or in doubt.
+    /// </summary>
+    byte[] SignPqcStateless(P2mrPqcSigningKey key, ReadOnlySpan<byte> sighash, byte hashType);
 
     /// <summary>
     /// A signature for an ECC key over <paramref name="sighash"/> (<c>key_version</c>

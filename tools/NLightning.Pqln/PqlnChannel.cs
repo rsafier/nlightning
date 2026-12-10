@@ -66,7 +66,7 @@ internal sealed class PqlnChannel
     public async Task WorkerAsync(CancellationToken ct)
     {
         if (Data.LocalKeys.Count > 0)
-            LoadKeys();
+            await LoadKeysAsync();
 
         while (!ct.IsCancellationRequested)
         {
@@ -117,13 +117,13 @@ internal sealed class PqlnChannel
 
     private string Short => Data.ChannelId[..8];
 
-    private void LoadKeys()
+    private async Task LoadKeysAsync()
     {
         if (_keys is not null)
             return;
 
-        _keys = PqlnChannelKeys.Load(_node.Seed, Path.Combine(_node.DataDirectory, "keys"), Data.ChanIndex, _node.Shrincs,
-                                     _node.P521, _node.Counters);
+        _keys = await PqlnChannelKeys.LoadAsync(_node.Seed, Path.Combine(_node.DataDirectory, "keys"), Data.ChanIndex,
+                                                _node.Shrincs, _node.P521, _node.Stopping);
         _tx = new PqlnTransactions(Data);
     }
 
@@ -222,7 +222,7 @@ internal sealed class PqlnChannel
     public async Task<JsonNode?> OpenAsync()
     {
         var d = Data;
-        LoadKeys();
+        await LoadKeysAsync();
         d.LocalKeys = Keys.Public();
         Save();
         await SendAsync(new JsonObject
@@ -314,7 +314,7 @@ internal sealed class PqlnChannel
         if (feeRate is < 1 or > 1_000 || delay is < 1 or > 2_016 || Long(open, "dust_limit") is < 330 or > 100_000)
             throw new PqlnProtocolException("channel parameters out of range");
 
-        LoadKeysForAccept();
+        await LoadKeysAsync();
         d.FundingSat = fundingSat;
         d.FeeRate = feeRate;
         d.DustLimit = Long(open, "dust_limit");
@@ -346,12 +346,6 @@ internal sealed class PqlnChannel
         d.State = PqlnChannelStates.AwaitingFunding;
         Save();
         await SendAsync(new JsonObject { ["type"] = "funding_signed", ["sig"] = Convert.ToHexStringLower(signature) });
-    }
-
-    private void LoadKeysForAccept()
-    {
-        // The transactions read the keys from the data, which the accept flow fills right after.
-        LoadKeys();
     }
 
     /// <summary>The funding has its depth: send <c>channel_ready</c> with our revocation hash 1.</summary>
@@ -730,6 +724,8 @@ internal sealed class PqlnChannel
         var leaf = Str(closingSigned, "leaf");
         if (leaf is not ("pqc" or "ecc"))
             throw new PqlnProtocolException("the closing leaf is pqc or ecc");
+        if (leaf == "ecc" && !_node.Options.AllowEccClose)
+            throw new PqlnProtocolException("a close through the P-521 leaf is not accepted from a peer here");
 
         var fee = Tx.ClosingFee(leaf);
         if (Long(closingSigned, "fee_sat") != fee)

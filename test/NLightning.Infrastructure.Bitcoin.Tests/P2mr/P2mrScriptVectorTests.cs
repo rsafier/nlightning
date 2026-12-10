@@ -38,15 +38,27 @@ public class P2mrScriptVectorTests
                     $"{comment}: standard {standard}");
     }
 
+    /// <summary>The spends that are valid before the Tripwire.</summary>
+    public static TheoryData<int> ValidCases
+    {
+        get
+        {
+            var data = new TheoryData<int>();
+            var vectors = P2mrVectorKit.Load(File);
+            for (var i = 0; i < vectors.GetArrayLength(); i++)
+                if (vectors[i].GetProperty("error").ValueKind == System.Text.Json.JsonValueKind.Null)
+                    data.Add(i);
+
+            return data;
+        }
+    }
+
     [Theory]
-    [MemberData(nameof(Cases))]
+    [MemberData(nameof(ValidCases))]
     public void Given_ANodeSpendVector_When_TheTripwireIsTripped_Then_OnlyEccLeavesAreRefused(int index)
     {
         // Arrange
         var vector = P2mrVectorKit.Load(File)[index];
-        if (vector.GetProperty("error").ValueKind != System.Text.Json.JsonValueKind.Null)
-            return;
-
         var transaction = P2mrVectorKit.ParseTransaction(P2mrVectorKit.Hex(vector, "tx"));
         var spent = new[] { P2mrVectorKit.ParseTxOut(P2mrVectorKit.Hex(vector, "prevout")) };
 

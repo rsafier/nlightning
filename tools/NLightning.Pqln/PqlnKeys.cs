@@ -17,9 +17,11 @@ using Infrastructure.Bitcoin.Crypto.P521;
 /// py-pqln's own derivation (<c>pqln/keys.py</c>), so a seed gives the same keys in both implementations.
 /// </summary>
 /// <remarks>
-/// Every SHRINCS signature goes through <see cref="IShrincsService.SignStatefulAsync"/>: the counter is claimed in
-/// the durable store and committed before the signature exists. There is no stateless fallback: a key that has
-/// signed 256 times refuses (fees are sized for 660-byte signatures).
+/// Every SHRINCS signature goes through <see cref="IShrincsService.SignStatefulAsync"/>, whose one counter store is
+/// bound when the node is built: the counter is claimed for the message and committed before the signature exists,
+/// and signing the same message again (a retransmission, a rebroadcast) returns the same signature with the same
+/// counter. There is no stateless fallback: a key that has signed 256 messages refuses (fees are sized for 660-byte
+/// signatures), and so does a key whose counter state is missing.
 /// </remarks>
 internal sealed class PqlnChannelKeys
 {
@@ -41,31 +43,31 @@ internal sealed class PqlnChannelKeys
     private readonly byte[] _perCommitSeed;
     private readonly IShrincsService _shrincs;
     private readonly IP521SchnorrService _p521;
-    private readonly IShrincsCounterStore _counters;
-    private readonly string _auditPath;
-    private readonly Lock _auditLock = new();
 
-    private PqlnChannelKeys(byte[] perCommitSeed, IShrincsService shrincs, IP521SchnorrService p521,
-                            IShrincsCounterStore counters, string auditPath)
+    private PqlnChannelKeys(byte[] perCommitSeed, IShrincsService shrincs, IP521SchnorrService p521)
     {
         _perCommitSeed = perCommitSeed;
         _shrincs = shrincs;
         _p521 = p521;
-        _counters = counters;
-        _auditPath = auditPath;
     }
 
-    /// <summary>Loads the keys of channel <paramref name="index"/>, generating and saving them at the first use.</summary>
-    public static PqlnChannelKeys Load(byte[] nodeSeed, string keyDirectory, int index, IShrincsService shrincs,
-                                       IP521SchnorrService p521, IShrincsCounterStore counters)
+    /// <summary>
+    /// Loads the keys of channel <paramref name="index"/>. At the first use it generates them, saves them, and
+    /// records each SHRINCS key in the counter store with every one-time key unused; a key set that was saved but
+    /// whose registration did not finish is registered then (it has never signed). Keys whose registration finished
+    /// are never registered again: if their counter state is gone, signing refuses.
+    /// </summary>
+    public static async Task<PqlnChannelKeys> LoadAsync(byte[] nodeSeed, string keyDirectory, int index,
+                                                        IShrincsService shrincs, IP521SchnorrService p521,
+                                                        CancellationToken ct)
     {
         Directory.CreateDirectory(keyDirectory);
-        var keys = new PqlnChannelKeys(SHA256.HashData(Tagged(nodeSeed, "pqln/percommit/", null, index)), shrincs, p521,
-                                       counters, Path.Combine(keyDirectory, $"{index}-signatures.log"));
+        var keys = new PqlnChannelKeys(SHA256.HashData(Tagged(nodeSeed, "pqln/percommit/", null, index)), shrincs, p521);
         var path = Path.Combine(keyDirectory, $"{index}-shrincs.json");
         var stored = File.Exists(path)
-                         ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path)) ?? []
+                         ? JsonSerializer.Deserialize<Dictionary<string, string>>(await File.ReadAllTextAsync(path, ct)) ?? []
                          : [];
+        var registered = stored.GetValueOrDefault(RegisteredKey) == "true";
         foreach (var role in ShrincsRoles)
         {
             // Key generation computes the whole tree, so the secret key (which holds its roots) is kept.
@@ -80,8 +82,15 @@ internal sealed class PqlnChannelKeys
             keys._shrincsPublic[role] = P2mrScripts.PqcShrincsKey(shrincs.GetPublicKey(keys._shrincsSecret[role]));
         }
 
-        if (!File.Exists(path))
+        if (!registered)
+        {
+            stored[RegisteredKey] = "false";
             PqlnFiles.WriteSecret(path, JsonSerializer.Serialize(stored));
+            foreach (var role in ShrincsRoles)
+                await keys.RegisterIfNewAsync(role, ct);
+            stored[RegisteredKey] = "true";
+            PqlnFiles.WriteSecret(path, JsonSerializer.Serialize(stored));
+        }
 
         foreach (var role in P521Roles)
         {
@@ -91,6 +100,21 @@ internal sealed class PqlnChannelKeys
         }
 
         return keys;
+    }
+
+    private const string RegisteredKey = "registered";
+
+    /// <summary>A registration that was interrupted may have recorded some of the keys already.</summary>
+    private async Task RegisterIfNewAsync(string role, CancellationToken ct)
+    {
+        try
+        {
+            await _shrincs.PeekNextCounterAsync(_shrincsSecret[role], ct);
+        }
+        catch (Domain.Exceptions.ShrincsStateException)
+        {
+            await _shrincs.RegisterKeyAsync(_shrincsSecret[role], ct);
+        }
     }
 
     /// <summary>The public keys by role, hex, as <c>open_channel</c> and <c>accept_channel</c> carry them.</summary>
@@ -118,29 +142,33 @@ internal sealed class PqlnChannelKeys
     {
         var counters = new Dictionary<string, ulong>();
         foreach (var role in ShrincsRoles)
-            counters[role] = await _counters.PeekNextAsync(_shrincsPublic[role].AsMemory(1), ct);
+            counters[role] = await _shrincs.PeekNextCounterAsync(_shrincsSecret[role], ct);
 
         return counters;
     }
 
     /// <summary>
     /// A signature as pushed in a PQC leaf: a stateful SHRINCS signature of the 32-byte signature message, then the
-    /// hash type SIGHASH_ALL. The counter is committed to the store before the signature is made.
+    /// hash type SIGHASH_ALL. The counter is committed to the store, with the message's digest, before the signature
+    /// is made; the same message again gives the same signature and counter.
     /// </summary>
     public async Task<byte[]> SignPqcAsync(string role, byte[] sighash, CancellationToken ct)
     {
         var signature = await _shrincs.SignStatefulAsync(_shrincsSecret[role], sighash, ReadOnlyMemory<byte>.Empty,
-                                                         _counters, ShrincsExhaustionPolicy.Fail, ct);
+                                                         ShrincsExhaustionPolicy.Fail, ct);
         if (signature.Signature.Length != ShrincsSignatureLen)
             throw new InvalidOperationException($"A SHRINCS signature of {signature.Signature.Length} bytes");
-
-        lock (_auditLock)
-            File.AppendAllText(_auditPath, $"{role} {signature.Counter} {Convert.ToHexStringLower(SHA256.HashData(sighash))}\n");
 
         return [.. signature.Signature, SighashAll];
     }
 
-    /// <summary>A P-521 signature with the hash type SIGHASH_ALL (133 bytes), for an ECC leaf.</summary>
+    /// <summary>
+    /// A P-521 signature with the hash type SIGHASH_ALL (133 bytes), for an ECC leaf. The only place this peer signs
+    /// with P-521 is a cooperative close through the funding output's ECC leaf (<c>funding_ecc</c>); the
+    /// <c>payment_ecc</c> key never signs (we sweep to_remote through its PQC leaf). The P-521 code is not
+    /// constant-time (NL-1436), so a close the <b>peer</b> starts through that leaf is refused unless the node was
+    /// started with <see cref="PqlnNodeOptions.AllowEccClose"/>.
+    /// </summary>
     public byte[] SignEcc(string role, byte[] sighash) => [.. _p521.Sign(_p521Secret[role], sighash), SighashAll];
 
     /// <summary>Checks a signature, as pushed, for a 49-byte SHRINCS key of the PQC leaf version.</summary>

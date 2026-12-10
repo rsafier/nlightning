@@ -31,14 +31,14 @@ internal sealed class P2mrSigner : IP2mrSigner
     /// <inheritdoc/>
     public byte[] GetPublicKey(P2mrPqcSigningKey key)
     {
-        CheckKey(key);
-        var shrincs = _shrincs.GetPublicKey(key.ShrincsSecretKey);
+        ArgumentNullException.ThrowIfNull(key);
+        var shrincs = _shrincs.GetPublicKey(key.GetShrincsSecretKey());
         return key.KeyType switch
         {
             P2mrConstants.KeyTypeShrincs => P2mrScripts.PqcShrincsKey(shrincs),
-            P2mrConstants.KeyTypeHybrid => P2mrScripts.PqcHybridKey(shrincs, _p521.GetPublicKey(key.P521SecretKey)),
-            _ => P2mrScripts.PqcHybridSecp256K1Key(shrincs, _p521.GetPublicKey(key.P521SecretKey),
-                                                   Secp256K1XOnlyPubKey(key.Secp256K1SecretKey))
+            P2mrConstants.KeyTypeHybrid => P2mrScripts.PqcHybridKey(shrincs, _p521.GetPublicKey(key.GetP521SecretKey())),
+            _ => P2mrScripts.PqcHybridSecp256K1Key(shrincs, _p521.GetPublicKey(key.GetP521SecretKey()),
+                                                   Secp256K1XOnlyPubKey(key.GetSecp256K1SecretKey()))
         };
     }
 
@@ -46,35 +46,46 @@ internal sealed class P2mrSigner : IP2mrSigner
     public byte[] GetPublicKey(P2mrEccSigningKey key)
     {
         ArgumentNullException.ThrowIfNull(key);
-        var p521 = _p521.GetPublicKey(key.P521SecretKey);
-        return key.Secp256K1SecretKey is null
-                   ? p521
-                   : P2mrScripts.EccHybridSecp256K1Key(p521, Secp256K1XOnlyPubKey(key.Secp256K1SecretKey));
+        var p521 = _p521.GetPublicKey(key.GetP521SecretKey());
+        return key.GetSecp256K1SecretKey() is { } secp
+                   ? P2mrScripts.EccHybridSecp256K1Key(p521, Secp256K1XOnlyPubKey(secp))
+                   : p521;
     }
 
     /// <inheritdoc/>
     public async Task<byte[]> SignPqcAsync(P2mrPqcSigningKey key, ReadOnlyMemory<byte> sighash, byte hashType,
-                                           IShrincsCounterStore counterStore,
                                            ShrincsExhaustionPolicy exhaustionPolicy = ShrincsExhaustionPolicy.Fail,
                                            CancellationToken cancellationToken = default)
     {
-        CheckKey(key);
+        ArgumentNullException.ThrowIfNull(key);
         CheckSighash(sighash.Span);
         if (!IsDefinedHashType(hashType) || hashType == 0)
             throw new ArgumentException("A PQC signature needs a hash type of 0x01-0x03 or 0x81-0x83",
                                         nameof(hashType));
 
-        // Weakest first: each part signs the signature message followed by every signature byte before it.
+        // Weakest first: each part signs the signature message followed by every signature byte before it. The
+        // elliptic-curve parts take their auxiliary randomness from the key and the message, so the same message
+        // gives the same bytes for SHRINCS to sign, and signing it again takes the same one-time counter.
         var message = sighash.ToArray();
-        if (key.Secp256K1SecretKey is not null)
-            message = [.. message, .. SignSecp256K1(key.Secp256K1SecretKey, sighash.Span, null)];
-        if (key.P521SecretKey is not null)
-            message = [.. message, .. _p521.Sign(key.P521SecretKey, message)];
+        if (key.GetSecp256K1SecretKey() is { } secp)
+            message = [.. message, .. SignSecp256K1(secp, sighash.Span, DerivedAux(secp, sighash.Span))];
+        if (key.GetP521SecretKey() is { } p521)
+            message = [.. message, .. _p521.Sign(p521, message, DerivedAux(p521, message))];
 
-        var shrincs = await _shrincs.SignStatefulAsync(key.ShrincsSecretKey, message, ReadOnlyMemory<byte>.Empty,
-                                                       counterStore, exhaustionPolicy, cancellationToken)
-                                    .ConfigureAwait(false);
+        var shrincs = await _shrincs.SignStatefulAsync(key.GetShrincsSecretKey(), message, ReadOnlyMemory<byte>.Empty,
+                                                       exhaustionPolicy, cancellationToken).ConfigureAwait(false);
         return [.. message.AsSpan(SighashLen), .. shrincs.Signature, hashType];
+    }
+
+    /// <inheritdoc/>
+    public byte[] SignPqcStateless(P2mrPqcSigningKey key, ReadOnlySpan<byte> sighash, byte hashType)
+    {
+        if (!IsDefinedHashType(hashType) || hashType == 0)
+            throw new ArgumentException("A PQC signature needs a hash type of 0x01-0x03 or 0x81-0x83",
+                                        nameof(hashType));
+
+        var (ecc, message) = SignPqcEccParts(key, sighash, null);
+        return [.. ecc, .. _shrincs.SignStateless(key.GetShrincsSecretKey(), message, default), hashType];
     }
 
     /// <inheritdoc/>
@@ -92,10 +103,10 @@ internal sealed class P2mrSigner : IP2mrSigner
         if (!IsDefinedHashType(hashType))
             throw new ArgumentException("Undefined hash type", nameof(hashType));
 
-        var secp = key.Secp256K1SecretKey is null
-                       ? Array.Empty<byte>()
-                       : SignSecp256K1(key.Secp256K1SecretKey, sighash, auxRand);
-        var p521 = _p521.Sign(key.P521SecretKey, [.. sighash, .. secp], auxRand);
+        var secp = key.GetSecp256K1SecretKey() is { } secpKey
+                       ? SignSecp256K1(secpKey, sighash, auxRand)
+                       : Array.Empty<byte>();
+        var p521 = _p521.Sign(key.GetP521SecretKey(), [.. sighash, .. secp], auxRand);
         return hashType == 0 ? [.. secp, .. p521] : [.. secp, .. p521, hashType];
     }
 
@@ -106,16 +117,23 @@ internal sealed class P2mrSigner : IP2mrSigner
     internal (byte[] EccSignatures, byte[] ShrincsMessage) SignPqcEccParts(P2mrPqcSigningKey key,
                                                                          ReadOnlySpan<byte> sighash, byte[]? auxRand)
     {
-        CheckKey(key);
+        ArgumentNullException.ThrowIfNull(key);
         CheckSighash(sighash);
         var message = sighash.ToArray();
-        if (key.Secp256K1SecretKey is not null)
-            message = [.. message, .. SignSecp256K1(key.Secp256K1SecretKey, sighash, auxRand)];
-        if (key.P521SecretKey is not null)
-            message = [.. message, .. _p521.Sign(key.P521SecretKey, message, auxRand)];
+        if (key.GetSecp256K1SecretKey() is { } secp)
+            message = [.. message, .. SignSecp256K1(secp, sighash, auxRand)];
+        if (key.GetP521SecretKey() is { } p521)
+            message = [.. message, .. _p521.Sign(p521, message, auxRand)];
 
         return (message[SighashLen..], message);
     }
+
+    /// <summary>
+    /// Auxiliary randomness that is a secret function of the key and the message:
+    /// <c>HMAC-SHA256(secret key, "nltg/p2mr/aux" || message)</c>.
+    /// </summary>
+    private static byte[] DerivedAux(byte[] secretKey, ReadOnlySpan<byte> message) =>
+        System.Security.Cryptography.HMACSHA256.HashData(secretKey, (byte[])[.. "nltg/p2mr/aux"u8, .. message]);
 
     /// <inheritdoc/>
     public P2mrSpendError VerifySignature(byte leafVersion, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> signature,
@@ -233,20 +251,6 @@ internal sealed class P2mrSigner : IP2mrSigner
     {
         if (sighash.Length != SighashLen)
             throw new ArgumentException("A signature message hash is 32 bytes", nameof(sighash));
-    }
-
-    private static void CheckKey(P2mrPqcSigningKey key)
-    {
-        ArgumentNullException.ThrowIfNull(key);
-        var valid = key.KeyType switch
-        {
-            P2mrConstants.KeyTypeShrincs => key.P521SecretKey is null && key.Secp256K1SecretKey is null,
-            P2mrConstants.KeyTypeHybrid => key.P521SecretKey is not null && key.Secp256K1SecretKey is null,
-            P2mrConstants.KeyTypeHybridSecp256K1 => key.P521SecretKey is not null && key.Secp256K1SecretKey is not null,
-            _ => false
-        };
-        if (!valid || key.ShrincsSecretKey is null)
-            throw new ArgumentException("The secret keys do not match the PQC key type", nameof(key));
     }
 
     private static byte[] Secp256K1XOnlyPubKey(byte[]? secretKey)

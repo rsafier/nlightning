@@ -23,12 +23,18 @@ is not implemented). Control methods: `getinfo`, `connect`, `open`, `listchannel
 
 ## State
 
-`<datadir>/keys/shrincs-counters.state` holds the next one-time counter of every SHRINCS key of the node. A claim is
-written (temporary file, flush to disk, rename, under a lock file) **before** the signature that uses it is made,
-and a key that has signed 256 times refuses: there is no stateless fallback, because py-pqln sizes its fees for
-660-byte signatures. **Never copy the data directory or restore it from a backup.** `<index>-signatures.log` lists
-the SHA-256 of every message signed, by key and counter. Channel state is one JSON file per channel, written
+`<datadir>/keys/shrincs-counters.state` is the journal of every one-time counter of the node. It is made once, with
+the node's seed, and bound to the SHRINCS service when the node starts; a channel key is registered in it when it
+is generated. A claim is appended and flushed to disk, with the digest of the message, **before** the signature
+that uses it is made; signing the same message again returns the same signature and counter. A key that has signed
+256 messages refuses: there is no stateless fallback, because py-pqln sizes its fees for 660-byte signatures. A
+seed without its journal, or a journal that lost a key, refuses to sign: nothing ever restarts at counter 0.
+**Never copy the data directory or restore it from a backup.** Channel state is one JSON file per channel, written
 atomically before any message that depends on it is sent.
+
+P-521 signs in one place only: a cooperative close through the funding output's ECC leaf. The P-521 code is not
+constant-time (NL-1436), so a close the peer starts through that leaf is refused unless the node runs with
+`--allow-ecc-close`.
 
 ## What is checked
 

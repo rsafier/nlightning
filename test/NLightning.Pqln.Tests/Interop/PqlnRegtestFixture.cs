@@ -89,7 +89,8 @@ public sealed class PqlnRegtestFixture : IAsyncLifetime
             PeerPort = OurPeerPort,
             ControlPort = OurControlPort,
             Delay = Delay,
-            Poll = TimeSpan.FromMilliseconds(500)
+            Poll = TimeSpan.FromMilliseconds(500),
+            AllowEccClose = true // the ECC-leaf close scenario; off by default (NL-1436)
         })
         {
             Logger = line =>

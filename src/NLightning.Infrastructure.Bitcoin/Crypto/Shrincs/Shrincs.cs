@@ -209,7 +209,8 @@ internal static class Shrincs
             && root.SequenceEqual(sfRoot);
     }
 
-    private static void CheckStructure(ShrincsStructure structure, ulong maxLeaves)
+    /// <summary>Refuses a tree this implementation will not compute.</summary>
+    internal static void CheckStructure(ShrincsStructure structure, ulong maxLeaves)
     {
         if (structure.IsBalanced && structure.Depth > ShrincsConstants.BalancedMaxDepth)
             throw new ArgumentException("A balanced SHRINCS tree is at most 64 levels deep", nameof(structure));

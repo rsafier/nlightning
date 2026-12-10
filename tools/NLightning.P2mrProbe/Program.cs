@@ -39,12 +39,20 @@ internal static class Program
         try
         {
             var options = Options.Parse(args.AsSpan(1));
-            await using var services = new ServiceCollection().AddP2mrServices().BuildServiceProvider();
-            using var client = new ShrincsNetClient(options.Get("--esplora"), options.Get("--faucet"));
             var directory = Path.GetFullPath(options.Get("--dir") ?? DefaultDirectory);
+            if (args[0] == "bench")
+                return await BenchAsync(cancellation.Token);
+
+            // One counter journal for the whole process, bound to the SHRINCS service: no command can sign with
+            // another store. The journal is made by init and never recreated: a missing one refuses stateful signing.
+            await using var services = new ServiceCollection()
+                                      .AddSingleton<IShrincsCounterStore>(
+                                           new FileShrincsCounterStore(Path.Combine(directory, ProbeWallet.CounterFileName)))
+                                      .AddP2mrServices().BuildServiceProvider();
+            using var client = new ShrincsNetClient(options.Get("--esplora"), options.Get("--faucet"));
             return args[0] switch
             {
-                "init" => Init(directory, options, services),
+                "init" => await InitAsync(directory, options, services, cancellation.Token),
                 "address" => Address(directory, services),
                 "faucet" => await FaucetAsync(directory, options, services, client, cancellation.Token),
                 "status" => await StatusAsync(directory, services, client, cancellation.Token),
@@ -52,7 +60,6 @@ internal static class Program
                 "scan" => await ScanAsync(directory, services, client, cancellation.Token),
                 "send" => await SendAsync(directory, options, services, client, cancellation.Token),
                 "txstatus" => await TxStatusAsync(options, client, cancellation.Token),
-                "bench" => await BenchAsync(services, cancellation.Token),
                 _ => Fail($"Unknown command '{args[0]}'")
             };
         }
@@ -69,7 +76,8 @@ internal static class Program
         }
     }
 
-    private static int Init(string directory, Options options, IServiceProvider services)
+    private static async Task<int> InitAsync(string directory, Options options, IServiceProvider services,
+                                             CancellationToken ct)
     {
         // Experimental: the same switch the node's features use.
         ShrincsNetConstants.Register(options.Has("--allow-experimental"));
@@ -77,13 +85,19 @@ internal static class Program
         if (depth is < 1 or > 128)
             throw new ArgumentException("--depth is 1 to 128");
 
-        var wallet = ProbeWallet.Create(directory, depth, services.GetRequiredService<IShrincsService>(),
-                                        services.GetRequiredService<IP521SchnorrService>(),
-                                        services.GetRequiredService<IP2mrSigner>());
+        Directory.CreateDirectory(directory);
+        if (File.Exists(Path.Combine(directory, ProbeWallet.KeyFileName)))
+            throw new InvalidOperationException("A key set exists in that directory: a key set is never replaced");
+
+        // The journal is created exactly once, here, together with the keys it guards.
+        FileShrincsCounterStore.Create(Path.Combine(directory, ProbeWallet.CounterFileName));
+        var wallet = await ProbeWallet.CreateAsync(directory, depth, services.GetRequiredService<IShrincsService>(),
+                                                   services.GetRequiredService<IP521SchnorrService>(),
+                                                   services.GetRequiredService<IP2mrSigner>(), ct);
         Console.WriteLine($"Key set written to {Path.Combine(directory, ProbeWallet.KeyFileName)} (secret, never printed).");
         Console.WriteLine($"Each SHRINCS key signs {depth + 1} times statefully, then statelessly (5,777-byte signatures).");
-        Console.WriteLine("Never copy this directory or restore it from a backup: the counter file is the only record of");
-        Console.WriteLine("which one-time keys are spent.");
+        Console.WriteLine("Never copy this directory or restore it from a backup: the counter journal is the only record of");
+        Console.WriteLine("which one-time keys are spent. If it is lost or damaged, send refuses unless --stateless.");
         Console.WriteLine($"Address: {wallet.Address}");
         return 0;
     }
@@ -155,16 +169,22 @@ internal static class Program
     {
         var wallet = ProbeWallet.Load(directory, services.GetRequiredService<IP2mrSigner>());
         var shrincs = services.GetRequiredService<IShrincsService>();
-        var store = new FileShrincsCounterStore(Path.Combine(directory, ProbeWallet.CounterFileName));
         Console.WriteLine($"Address:  {wallet.Address}");
         Console.WriteLine($"Tip:      {await client.GetTipHeightAsync(ct)}");
         Console.WriteLine($"Tripwire: {(await client.IsTripwireTrippedAsync(ct) ? "TRIPPED (the ecc leaf is dead)" : "not tripped")}");
         foreach (var (name, key) in new[] { ("shrincs", wallet.Shrincs), ("hybrid", wallet.Hybrid) })
         {
-            var structure = shrincs.GetStructure(key.ShrincsSecretKey);
-            var next = await store.PeekNextAsync(shrincs.GetPublicKey(key.ShrincsSecretKey), ct);
-            Console.WriteLine($"Leaf {name,-8} next counter {next} of {structure.Capacity} "
-                            + $"(next SHRINCS signature: {structure.SignatureLen(next)} bytes)");
+            var structure = shrincs.GetStructure(key.GetShrincsSecretKey());
+            try
+            {
+                var next = await shrincs.PeekNextCounterAsync(key.GetShrincsSecretKey(), ct);
+                Console.WriteLine($"Leaf {name,-8} next counter {next} of {structure.Capacity} "
+                                + $"(next SHRINCS signature: {structure.SignatureLen(next)} bytes)");
+            }
+            catch (Domain.Exceptions.ShrincsStateException e)
+            {
+                Console.WriteLine($"Leaf {name,-8} NO COUNTER STATE, stateless signatures only: {e.Message}");
+            }
         }
 
         var coins = ProbeCoins.Load(directory).Coins;
@@ -214,10 +234,12 @@ internal static class Program
                           : await client.GetFeeRateAsync(ct);
         var builder = services.GetRequiredService<P2mrSpendBuilder>();
         var payments = new[] { new P2mrPayment(destination, sats) };
+        var dryRun = options.Has("--dry-run");
         var spend = leafName switch
         {
             "shrincs" => await BuildPqcAsync(wallet.Shrincs),
             "hybrid" => await BuildPqcAsync(wallet.Hybrid),
+            "ecc" when dryRun => throw new ArgumentException("--dry-run is for the shrincs and hybrid leaves"),
             "ecc" => builder.BuildEcc(wallet.Tree, wallet.Ecc, coins, payments, feeRate,
                                       await client.IsTripwireTrippedAsync(ct)),
             _ => throw new ArgumentException("--leaf is shrincs, hybrid or ecc")
@@ -226,9 +248,9 @@ internal static class Program
         Console.WriteLine($"Spending {coins.Count} input(s) through the {leafName} leaf: {spend.VirtualSize} vbytes, "
                         + $"fee {spend.FeeSat} sat, change {spend.ChangeSat} sat, "
                         + $"signature(s) of {string.Join(", ", spend.SignatureSizes)} bytes");
-        if (options.Has("--dry-run"))
+        if (dryRun)
         {
-            Console.WriteLine($"Dry run, not broadcast (the SHRINCS counters it claimed stay spent): {spend.TxId}");
+            Console.WriteLine("Dry run: nothing was signed and no one-time counter was claimed.");
             return 0;
         }
 
@@ -245,10 +267,15 @@ internal static class Program
 
         Task<P2mrSpendResult> BuildPqcAsync(P2mrPqcSigningKey key)
         {
-            // The counter file commits each claim before the signature that uses it is made.
-            var store = new FileShrincsCounterStore(Path.Combine(directory, ProbeWallet.CounterFileName));
+            // --stateless never touches the journal: the explicit choice when the counter state is lost or in doubt.
+            if (options.Has("--stateless"))
+                return Task.FromResult(builder.BuildPqcStateless(wallet.Tree, key, coins, payments, feeRate));
+
+            // --allow-stateless only falls back when the journal says the key is used up.
             var policy = options.Has("--allow-stateless") ? ShrincsExhaustionPolicy.Stateless : ShrincsExhaustionPolicy.Fail;
-            return builder.BuildPqcAsync(wallet.Tree, key, coins, payments, feeRate, store, policy, ct);
+            return dryRun
+                       ? builder.EstimatePqcAsync(wallet.Tree, key, coins, payments, feeRate, policy, ct)
+                       : builder.BuildPqcAsync(wallet.Tree, key, coins, payments, feeRate, policy, ct);
         }
     }
 
@@ -259,57 +286,70 @@ internal static class Program
         return 0;
     }
 
-    /// <summary>Times the experimental primitives on this machine (no network, throwaway keys).</summary>
-    private static async Task<int> BenchAsync(IServiceProvider services, CancellationToken ct)
+    /// <summary>
+    /// Times the experimental primitives on this machine: no network, and keys from fresh random seeds that are
+    /// thrown away with their counter journal in a temporary directory. No real key is ever signed with here.
+    /// </summary>
+    private static async Task<int> BenchAsync(CancellationToken ct)
     {
-        var shrincs = services.GetRequiredService<IShrincsService>();
-        var p521 = services.GetRequiredService<IP521SchnorrService>();
-        var message = new byte[32];
-        var seed = new byte[48];
-
-        foreach (var structure in new[]
-                 {
-                     ShrincsStructure.Unbalanced(32), ShrincsStructure.Balanced(8), ShrincsStructure.Balanced(12),
-                     ShrincsStructure.Balanced(16)
-                 })
+        var scratch = Directory.CreateTempSubdirectory("p2mr-probe-bench-");
+        try
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            var (secretKey, publicKey) = shrincs.GenerateKey(seed, structure);
-            var keygen = watch.Elapsed;
-            var store = new InMemoryShrincsCounterStore();
-            watch.Restart();
-            var signature = await shrincs.SignStatefulAsync(secretKey, message, default, store, cancellationToken: ct);
-            var sign = watch.Elapsed;
-            watch.Restart();
-            var valid = shrincs.Verify(message, signature.Signature, default, publicKey);
-            Console.WriteLine($"SHRINCS {(structure.IsBalanced ? "balanced" : "unbalanced")} depth {structure.Depth,2}: "
-                            + $"keygen {keygen.TotalMilliseconds,9:F1} ms, stateful sign {sign.TotalMilliseconds,9:F1} ms "
-                            + $"({signature.Signature.Length} bytes), verify {watch.Elapsed.TotalMilliseconds:F2} ms ({valid})");
-            if (structure.Depth != 32)
-                continue;
+            var journal = FileShrincsCounterStore.Create(Path.Combine(scratch.FullName, "bench-counters.state"));
+            await using var services = new ServiceCollection().AddSingleton<IShrincsCounterStore>(journal)
+                                                              .AddP2mrServices().BuildServiceProvider();
+            var shrincs = services.GetRequiredService<IShrincsService>();
+            var p521 = services.GetRequiredService<IP521SchnorrService>();
+            var message = new byte[32];
+            foreach (var structure in new[]
+                     {
+                         ShrincsStructure.Unbalanced(32), ShrincsStructure.Balanced(8), ShrincsStructure.Balanced(12),
+                         ShrincsStructure.Balanced(16)
+                     })
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var (secretKey, publicKey) = shrincs.GenerateKey(System.Security.Cryptography.RandomNumberGenerator.GetBytes(48),
+                                                                 structure);
+                var keygen = watch.Elapsed;
+                await shrincs.RegisterKeyAsync(secretKey, ct);
+                watch.Restart();
+                var signature = await shrincs.SignStatefulAsync(secretKey, message, default, cancellationToken: ct);
+                var sign = watch.Elapsed;
+                watch.Restart();
+                var valid = shrincs.Verify(message, signature.Signature, default, publicKey);
+                Console.WriteLine($"SHRINCS {(structure.IsBalanced ? "balanced" : "unbalanced")} depth {structure.Depth,2}: "
+                                + $"keygen {keygen.TotalMilliseconds,9:F1} ms, stateful sign {sign.TotalMilliseconds,9:F1} ms "
+                                + $"({signature.Signature.Length} bytes), verify {watch.Elapsed.TotalMilliseconds:F2} ms ({valid})");
+                if (structure.Depth != 32)
+                    continue;
 
-            watch.Restart();
-            var stateless = shrincs.SignStateless(secretKey, message, default);
-            sign = watch.Elapsed;
-            watch.Restart();
-            valid = shrincs.Verify(message, stateless, default, publicKey);
-            Console.WriteLine($"SHRINCS stateless: sign {sign.TotalMilliseconds:F1} ms ({stateless.Length} bytes), "
-                            + $"verify {watch.Elapsed.TotalMilliseconds:F2} ms ({valid})");
+                watch.Restart();
+                var stateless = shrincs.SignStateless(secretKey, message, default);
+                sign = watch.Elapsed;
+                watch.Restart();
+                valid = shrincs.Verify(message, stateless, default, publicKey);
+                Console.WriteLine($"SHRINCS stateless: sign {sign.TotalMilliseconds:F1} ms ({stateless.Length} bytes), "
+                                + $"verify {watch.Elapsed.TotalMilliseconds:F2} ms ({valid})");
+            }
+
+            var p521Secret = p521.GenerateSecretKey();
+            var p521Public = p521.GetPublicKey(p521Secret);
+            var p521Watch = System.Diagnostics.Stopwatch.StartNew();
+            byte[] p521Signature = [];
+            for (var i = 0; i < 10; i++)
+                p521Signature = p521.Sign(p521Secret, message);
+            var p521Sign = p521Watch.Elapsed / 10;
+            p521Watch.Restart();
+            for (var i = 0; i < 10; i++)
+                p521.Verify(p521Public, message, p521Signature);
+            Console.WriteLine($"P-521 Schnorr: sign {p521Sign.TotalMilliseconds:F1} ms (includes a verification), "
+                            + $"verify {(p521Watch.Elapsed / 10).TotalMilliseconds:F1} ms");
+            return 0;
         }
-
-        var p521Secret = p521.GenerateSecretKey();
-        var p521Public = p521.GetPublicKey(p521Secret);
-        var p521Watch = System.Diagnostics.Stopwatch.StartNew();
-        byte[] p521Signature = [];
-        for (var i = 0; i < 10; i++)
-            p521Signature = p521.Sign(p521Secret, message);
-        var p521Sign = p521Watch.Elapsed / 10;
-        p521Watch.Restart();
-        for (var i = 0; i < 10; i++)
-            p521.Verify(p521Public, message, p521Signature);
-        Console.WriteLine($"P-521 Schnorr: sign {p521Sign.TotalMilliseconds:F1} ms (includes a verification), "
-                        + $"verify {(p521Watch.Elapsed / 10).TotalMilliseconds:F1} ms");
-        return 0;
+        finally
+        {
+            scratch.Delete(true);
+        }
     }
 
     /// <summary>A recorded output is spent only if the explorer's raw transaction still shows it as ours.</summary>
@@ -354,14 +394,14 @@ internal static class Program
             p2mr-probe: a single-address P2MR wallet for SHRINCSNET (experimental, test coins only)
 
             Commands:
-              init --allow-experimental [--depth <n>]   generate a key set (SHRINCS trees of n+1 one-time keys, default 32)
+              init --allow-experimental [--depth <n>]   generate a key set and its counter journal (n+1 one-time keys, default 32)
               address                                   print the tb1z address
               faucet [--sats <n>]                       claim test coins (solves the faucet's proof of work) and record them
               status                                    balance, outputs, SHRINCS counters, Tripwire
               import --txid <id>                        record the outputs of a transaction that pay this wallet
               scan                                      ask the explorer's address index for unknown outputs (slow)
               send --to <address|self> --sats <n> [--leaf shrincs|hybrid|ecc] [--fee-rate <sat/vB>]
-                   [--spend-unconfirmed] [--allow-stateless] [--dry-run]
+                   [--spend-unconfirmed] [--allow-stateless] [--stateless] [--dry-run]
               txstatus --txid <id>                      where a transaction is
               bench                                     time SHRINCS and P-521 on this machine (no network)
 
@@ -375,7 +415,7 @@ internal static class Program
     private sealed class Options
     {
         private static readonly HashSet<string> s_flags =
-            ["--allow-experimental", "--spend-unconfirmed", "--allow-stateless", "--dry-run"];
+            ["--allow-experimental", "--spend-unconfirmed", "--allow-stateless", "--stateless", "--dry-run"];
 
         private readonly Dictionary<string, string?> _values = new(StringComparer.Ordinal);
 

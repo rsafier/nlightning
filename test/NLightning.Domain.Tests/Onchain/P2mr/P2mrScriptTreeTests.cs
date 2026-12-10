@@ -4,8 +4,12 @@ using Domain.Onchain.P2mr;
 
 public class P2mrScriptTreeTests
 {
-    private static P2mrTreeNode Leaf(byte version, byte seed) =>
-        P2mrTreeNode.Leaf(version, P2mrScripts.SingleKeyScript(Enumerable.Repeat(seed, 49).ToArray()));
+    /// <summary>A single-key leaf with a well-formed key: a 49-byte SHRINCS key or a 66-byte P-521 key.</summary>
+    private static P2mrTreeNode Leaf(byte version, byte seed) => version == P2mrConstants.LeafVersionPqc
+        ? P2mrTreeNode.PqcLeaf([P2mrConstants.KeyTypeShrincs, .. Enumerable.Repeat(seed, 48)])
+        : P2mrTreeNode.EccLeaf(Enumerable.Repeat(seed, 66).ToArray());
+
+    private static byte[] PqcKey(byte seed = 5) => [P2mrConstants.KeyTypeShrincs, .. Enumerable.Repeat(seed, 48)];
 
     [Theory]
     [InlineData(2)]
@@ -59,15 +63,96 @@ public class P2mrScriptTreeTests
 
         // Act & Assert
         Assert.Throws<ArgumentException>(() => tree.GetControlBlock(Leaf(P2mrConstants.LeafVersionPqc, 1)));
-        Assert.Throws<ArgumentException>(() => P2mrTreeNode.Leaf(0xc3, [0x51]));
+        Assert.Throws<ArgumentException>(() => P2mrTreeNode.UnsafeLeafOfAnyVersion(0xc3, [0x51]));
+    }
+
+    [Theory]
+    [InlineData(0xc0)] // BIP 342 tapscript: undefined here, so anyone can spend
+    [InlineData(0xc6)]
+    [InlineData(0x00)]
+    public void Given_AnUndefinedLeafVersion_When_ALeafOrATreeIsBuilt_Then_ItIsRefused(byte version)
+    {
+        // Arrange
+        var script = P2mrScripts.SingleKeyScript(PqcKey());
+        var unsafeLeaf = P2mrTreeNode.UnsafeLeafOfAnyVersion(version, script);
+        var good = Leaf(P2mrConstants.LeafVersionPqc, 1);
+
+        // Act & Assert: the checked factory refuses, and so does a tree that is handed the unchecked leaf.
+        Assert.Throws<ArgumentException>(() => P2mrTreeNode.Leaf(version, script));
+        Assert.Throws<ArgumentException>(() => new P2mrScriptTree(P2mrTreeNode.Branch(good, unsafeLeaf)));
+        Assert.Throws<ArgumentException>(() => P2mrScriptTree.FromLeaves([good, unsafeLeaf]));
+        Assert.Equal(2, P2mrScriptTree.UnsafeWithUncheckedLeaves(P2mrTreeNode.Branch(good, unsafeLeaf)).Leaves.Count);
+    }
+
+    [Fact]
+    public void Given_AScriptWithOpSuccess_When_ALeafIsBuilt_Then_ItIsRefused()
+    {
+        // Arrange: OP_SUCCESS80 after a valid signature check makes the whole script anyone-can-spend.
+        byte[] script = [.. P2mrScripts.SingleKeyScript(PqcKey()), 0x50];
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => P2mrTreeNode.Leaf(P2mrConstants.LeafVersionPqc, script));
+        Assert.Contains("OP_SUCCESS", P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, script));
+        Assert.Contains("OP_SUCCESS", P2mrLeafPolicy.Check(P2mrConstants.LeafVersionEcc, [0x51, 0xbb]));
+    }
+
+    [Theory]
+    [InlineData(0x02, 49)] // P-521 alone is not a PQC key type
+    [InlineData(0x04, 49)]
+    [InlineData(0x00, 66)] // a bare P-521 key in the PQC leaf version
+    [InlineData(0x01, 48)] // a known type with the wrong size: unspendable
+    [InlineData(0x03, 49)]
+    [InlineData(0x07, 115)]
+    public void Given_APqcKeyOfAnUnknownTypeOrSize_When_ALeafIsBuilt_Then_ItIsRefused(byte type, int length)
+    {
+        // Arrange
+        byte[] key = [type, .. new byte[length - 1]];
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => P2mrTreeNode.PqcLeaf(key));
+        Assert.Throws<ArgumentException>(
+            () => P2mrTreeNode.Leaf(P2mrConstants.LeafVersionPqc, P2mrScripts.SingleKeyScript(key)));
+    }
+
+    [Theory]
+    [InlineData(32)] // an x-only secp256k1 key: unknown in the ECC leaf version, any signature passes
+    [InlineData(49)]
+    [InlineData(65)]
+    [InlineData(97)]
+    public void Given_AnEccKeyOfAnUnknownSize_When_ALeafIsBuilt_Then_ItIsRefused(int length)
+    {
+        Assert.Throws<ArgumentException>(() => P2mrTreeNode.EccLeaf(new byte[length]));
+        Assert.Throws<ArgumentException>(
+            () => P2mrTreeNode.Leaf(P2mrConstants.LeafVersionEcc, P2mrScripts.SingleKeyScript(new byte[length])));
+    }
+
+    [Fact]
+    public void Given_ScriptsOfTheChannelTemplates_When_Checked_Then_TheyPass()
+    {
+        // Arrange: 2-of-2, a hash lock with a key, and a timelock with a key.
+        var key = PqcKey();
+        byte[] twoOfTwo = [0x31, .. key, 0xad, 0x31, .. PqcKey(6), 0xac];
+        byte[] hashLock = [0xa8, 0x20, .. new byte[32], 0x88, 0x31, .. key, 0xac];
+        byte[] timeLock = [0x56, 0xb2, 0x75, 0x31, .. key, 0xac];
+
+        // Act & Assert
+        Assert.Null(P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, twoOfTwo));
+        Assert.Null(P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, hashLock));
+        Assert.Null(P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, timeLock));
+        Assert.NotNull(P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, [0xac]));
+        Assert.NotNull(P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, [0x4c]));
+        Assert.NotNull(P2mrLeafPolicy.Check(P2mrConstants.LeafVersionPqc, []));
     }
 
     [Fact]
     public void Given_TheSameLeavesUnderAnotherLeafVersion_When_Hashed_Then_TheRootDiffers()
     {
         // Arrange
-        var pqc = P2mrScriptTree.FromLeaves([Leaf(P2mrConstants.LeafVersionPqc, 1), Leaf(P2mrConstants.LeafVersionPqc, 2)]);
-        var ecc = P2mrScriptTree.FromLeaves([Leaf(P2mrConstants.LeafVersionEcc, 1), Leaf(P2mrConstants.LeafVersionPqc, 2)]);
+        var script = P2mrScripts.SingleKeyScript(new byte[66]);
+        var other = Leaf(P2mrConstants.LeafVersionPqc, 2);
+        var pqc = P2mrScriptTree.UnsafeWithUncheckedLeaves(
+            P2mrTreeNode.Branch(P2mrTreeNode.UnsafeLeafOfAnyVersion(P2mrConstants.LeafVersionPqc, script), other));
+        var ecc = P2mrScriptTree.FromLeaves([P2mrTreeNode.Leaf(P2mrConstants.LeafVersionEcc, script), other]);
 
         // Act & Assert
         Assert.NotEqual(pqc.MerkleRoot, ecc.MerkleRoot);

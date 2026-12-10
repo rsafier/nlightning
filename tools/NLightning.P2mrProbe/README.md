@@ -32,15 +32,23 @@ One script tree of three single-key leaves (`<key> OP_CHECKSIG`):
 ## State: read this
 
 The directory (`--dir`, default `./.p2mr-probe`, which the repository ignores) holds `keys.json` (the secret keys,
-owner-only, never printed) and `shrincs-counters.state`. A SHRINCS key signs each message with a one-time key
-chosen by a counter; **signing two transactions with one counter lets anyone forge**. The counter file is the only
-record of which counters are spent, and the tool commits a claim to it (temporary file, flush to disk, rename)
-before the signature that uses it is made.
+owner-only, never printed; the tool refuses to load it with any other permission) and `shrincs-counters.state`. A
+SHRINCS key signs each message with a one-time key chosen by a counter; **signing two transactions with one counter
+lets anyone forge**. The counter file is an append-only journal made once by `init`, together with the keys, and
+it is the only record of which counters are spent. A claim is appended and flushed to disk, with the digest of
+the message, before the signature that uses it is made.
 
 - Never copy the directory, restore it from a backup or run two copies of it.
-- A claimed counter is spent even when the transaction is never broadcast (`--dry-run` included).
+- **A missing, empty or damaged journal is a refusal**: `send` never starts a key over at counter 0. If the journal
+  is lost, `send --stateless` signs with 5,777-byte stateless signatures and touches no counter.
+- `--dry-run` shows size and fee and claims nothing. A transaction that was signed has spent its counters even if
+  the network refuses it.
 - Every input of a `shrincs` or `hybrid` spend costs one counter, and signatures grow by 16 bytes per counter.
-  When a key runs out, `send` refuses unless `--allow-stateless` (5,777-byte signatures, no counter).
+  When a key runs out, `send` refuses unless `--allow-stateless`.
+- A lock file left by a killed run (`shrincs-counters.state.lock`) refuses further claims: remove it once you are
+  sure no other copy is running.
+
+Each leaf has keys of its own (key file version 2): the hybrid and the ECC leaf share no P-521 or secp256k1 key.
 
 ## Outputs
 
